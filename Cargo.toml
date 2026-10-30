@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common-sdk",
+    "crates/device-sdk",
+    "crates/app-sdk",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+iot-proto-core = { path = "../protocol/core" }
+iot-proto-classical = { path = "../protocol/devices/classical" }
+iot-common = { path = "crates/common-sdk" }
+iot-device = { path = "crates/device-sdk" }
+iot-app = { path = "crates/app-sdk" }
+serde = { version = "=1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "=1.0.154", default-features = false, features = ["alloc"] }
+rumqttc = { version = "=0.25.1", default-features = false, features = ["use-rustls"] }
