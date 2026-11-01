@@ -302,15 +302,12 @@ mod tests {
         }
     }
 
-    fn state_event() -> ProtoEvent {
-        ProtoEvent::new(
-            Method::parse("device.state.report").unwrap(),
-            serde_json::json!({ "schema_version": 0 }),
-        )
+    fn proto_event(method: &str, params: Value) -> ProtoEvent {
+        ProtoEvent::new(Method::parse(method).unwrap(), params)
     }
 
     #[test]
-    fn two_devices_keep_request_ids_pending_and_inbox_isolated() {
+    fn two_devices_keep_job_and_device_messages_isolated() {
         let mut app = AppSdk::new(Addr::new("client", "app-a"));
         let (first, mut first_peer) = connect_peer(&mut app, "d1");
         let (second, mut second_peer) = connect_peer(&mut app, "d2");
@@ -318,15 +315,15 @@ mod tests {
         let first_id = app
             .send(
                 first,
-                "device.jog.start",
-                serde_json::json!({ "tag": "one" }),
+                "device.job.download",
+                serde_json::json!({ "file_url": "https://oss.example/one.nc" }),
             )
             .unwrap();
         let second_id = app
             .send(
                 second,
-                "device.jog.start",
-                serde_json::json!({ "tag": "two" }),
+                "device.device.set_fan",
+                serde_json::json!({ "speed": 60 }),
             )
             .unwrap();
         assert_eq!(first_id, 1);
@@ -346,45 +343,75 @@ mod tests {
 
         let first_request = take_request(&mut first_peer);
         let second_request = take_request(&mut second_peer);
-        assert_eq!(first_request.request.params["tag"], "one");
-        assert_eq!(second_request.request.params["tag"], "two");
+        assert_eq!(
+            first_request.request.params["file_url"],
+            "https://oss.example/one.nc"
+        );
+        assert_eq!(second_request.request.params["speed"], 60);
+        assert_eq!(first_request.request.method.as_str(), "device.job.download");
+        assert_eq!(
+            second_request.request.method.as_str(),
+            "device.device.set_fan"
+        );
         first_peer
             .send_response(
                 &first_request,
-                Response::ok(first_id, serde_json::json!({ "device": "one" })),
+                Response::ok(
+                    first_id,
+                    serde_json::json!({ "accepted": "download", "slot": "one" }),
+                ),
             )
             .unwrap();
         second_peer
             .send_response(
                 &second_request,
-                Response::ok(second_id, serde_json::json!({ "device": "two" })),
+                Response::ok(
+                    second_id,
+                    serde_json::json!({ "accepted": "set_fan", "slot": "two" }),
+                ),
             )
             .unwrap();
-        first_peer.send_event(state_event()).unwrap();
-        second_peer.send_event(state_event()).unwrap();
+        first_peer
+            .send_event(proto_event(
+                "device.job.download_progress",
+                serde_json::json!({ "percent": 100 }),
+            ))
+            .unwrap();
+        second_peer
+            .send_event(proto_event(
+                "device.device.fan_status",
+                serde_json::json!({ "speed": 60 }),
+            ))
+            .unwrap();
 
         match app.recv(first).unwrap().unwrap() {
             AppMessage::Response { response, .. } => match response.result {
-                ResponseResult::Ok(value) => assert_eq!(value["device"], "one"),
+                ResponseResult::Ok(value) => assert_eq!(value["slot"], "one"),
                 ResponseResult::Err(error) => panic!("unexpected first error: {error:?}"),
             },
             other => panic!("expected first response, got {other:?}"),
         }
         match app.recv(second).unwrap().unwrap() {
             AppMessage::Response { response, .. } => match response.result {
-                ResponseResult::Ok(value) => assert_eq!(value["device"], "two"),
+                ResponseResult::Ok(value) => assert_eq!(value["slot"], "two"),
                 ResponseResult::Err(error) => panic!("unexpected second error: {error:?}"),
             },
             other => panic!("expected second response, got {other:?}"),
         }
-        assert!(matches!(
-            app.recv(first).unwrap(),
-            Some(AppMessage::Event { .. })
-        ));
-        assert!(matches!(
-            app.recv(second).unwrap(),
-            Some(AppMessage::Event { .. })
-        ));
+        match app.recv(first).unwrap().unwrap() {
+            AppMessage::Event { method, params } => {
+                assert_eq!(method.as_str(), "device.job.download_progress");
+                assert_eq!(params["percent"], 100);
+            }
+            other => panic!("expected first job event, got {other:?}"),
+        }
+        match app.recv(second).unwrap().unwrap() {
+            AppMessage::Event { method, params } => {
+                assert_eq!(method.as_str(), "device.device.fan_status");
+                assert_eq!(params["speed"], 60);
+            }
+            other => panic!("expected second device event, got {other:?}"),
+        }
         assert!(app.recv(first).unwrap().is_none());
         assert!(app.recv(second).unwrap().is_none());
 
@@ -398,7 +425,12 @@ mod tests {
         let mut app = AppSdk::new(Addr::new("client", "app-poll"));
         let (idle, _idle_peer) = connect_peer(&mut app, "idle");
         let (active, mut active_peer) = connect_peer(&mut app, "active");
-        active_peer.send_event(state_event()).unwrap();
+        active_peer
+            .send_event(proto_event(
+                "client.state.changed",
+                serde_json::json!({ "schema_version": 0 }),
+            ))
+            .unwrap();
 
         let polls = app.poll_all();
         assert_eq!(polls.len(), 2);

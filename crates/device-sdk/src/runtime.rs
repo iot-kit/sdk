@@ -171,12 +171,9 @@ mod tests {
                     alloc::format!("failed after validating {}", request.method.as_str()),
                 ));
             }
-            let method = Method::parse("device.state.report")
+            let method = Method::parse("device.device.machine_state")
                 .map_err(|error| BehaviorError::new("test_event", error.message))?;
-            Ok(vec![Event::new(
-                method,
-                json!({ "schema_version": 0, "machine": { "state": "idle" } }),
-            )])
+            Ok(vec![Event::new(method, json!({ "state": "idle" }))])
         }
     }
 
@@ -207,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_request_applies_virtual_io_then_response_precedes_state_event() {
+    fn valid_request_applies_virtual_io_then_response_precedes_native_events() {
         let (mut app, mut device, handle) = rig(VirtualIo::new());
         let request_id = app
             .send(handle, "device.jog.start", valid_jog_params())
@@ -225,12 +222,16 @@ mod tests {
                 assert_eq!(*got, request_id);
                 assert!(response.is_ok());
                 assert!(behavior_called);
-                assert_eq!(events.len(), 1);
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].method.as_str(), "device.jog.position");
+                assert_eq!(events[0].params["x"], 0.1);
+                assert_eq!(events[1].method.as_str(), "device.device.machine_state");
+                assert_eq!(events[1].params["state"], "running");
             }
             other => panic!("expected handled request, got {other:?}"),
         }
         assert_eq!(device.behavior().applied_count(), 1);
-        assert_eq!(device.behavior().machine().state, "jogging");
+        assert_eq!(device.behavior().machine().state, "running");
         assert_eq!(device.behavior().machine().x, 0.1);
 
         let response = app.recv(handle).unwrap().unwrap();
@@ -245,16 +246,21 @@ mod tests {
             other => panic!("expected response first, got {other:?}"),
         }
 
-        let event = app.recv(handle).unwrap().unwrap();
-        match event {
+        match app.recv(handle).unwrap().unwrap() {
             AppMessage::Event { method, params } => {
-                assert_eq!(method.as_str(), "device.state.report");
-                assert_eq!(params["schema_version"], 0);
-                assert_eq!(params["machine"]["state"], "jogging");
-                assert_eq!(params["machine"]["position"]["x"], 0.1);
-                assert_eq!(params["timestamp_ms"], 1);
+                assert_eq!(method.as_str(), "device.jog.position");
+                assert_eq!(params["x"], 0.1);
+                assert_eq!(params["y"], 0.0);
+                assert_eq!(params["z"], 0.0);
             }
-            other => panic!("expected state event second, got {other:?}"),
+            other => panic!("expected jog position event second, got {other:?}"),
+        }
+        match app.recv(handle).unwrap().unwrap() {
+            AppMessage::Event { method, params } => {
+                assert_eq!(method.as_str(), "device.device.machine_state");
+                assert_eq!(params["state"], "running");
+            }
+            other => panic!("expected machine state event third, got {other:?}"),
         }
         assert!(app.recv(handle).unwrap().is_none());
     }
@@ -291,6 +297,30 @@ mod tests {
             },
             other => panic!("expected error response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn router_param_error_does_not_call_behavior() {
+        let (mut app, mut device, handle) = rig(RecordingBehavior::succeeding());
+        let request_id = app.send(handle, "device.job.download", json!({})).unwrap();
+
+        let handled = device.poll().unwrap().unwrap();
+        match &handled {
+            DevicePoll::Handled {
+                request_id: got,
+                response,
+                events,
+                behavior_called,
+                ..
+            } => {
+                assert_eq!(*got, request_id);
+                assert!(!response.is_ok());
+                assert!(!behavior_called);
+                assert!(events.is_empty());
+            }
+            other => panic!("expected handled parameter error, got {other:?}"),
+        }
+        assert_eq!(device.behavior().calls, 0);
     }
 
     #[test]

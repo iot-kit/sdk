@@ -10,7 +10,7 @@ use iot_common::{MqttConfig, MqttTransport, ReconnectPolicy, Session};
 use iot_device::{DevicePoll, DeviceRuntime, VirtualIo};
 use iot_proto_core::{Addr, ResponseResult};
 use mqtt_broker::MockMqttBroker;
-use serde_json::json;
+use serde_json::{json, Value};
 
 const APP_ID: &str = "maker-mqtt-example";
 const DEVICE_ID: &str = "virtual-mqtt-001";
@@ -51,65 +51,94 @@ fn main() -> Result<(), Box<dyn Error>> {
         broker.port()
     );
 
-    let request_id = app.send(
+    run_command(
+        &mut app,
+        &mut device,
         handle,
-        "device.jog.start",
-        json!({
-            "axis": "x",
-            "direction": "pos",
-            "feedrate": 1200.0
-        }),
+        "device.job.download",
+        json!({ "file_url": "https://oss.example/mqtt-job.nc" }),
     )?;
-    println!("app -> MQTT -> device: device.jog.start request_id={request_id}");
+    run_command(&mut app, &mut device, handle, "device.job.load", json!({}))?;
+    run_command(&mut app, &mut device, handle, "device.job.start", json!({}))?;
+    run_command(
+        &mut app,
+        &mut device,
+        handle,
+        "device.device.set_fan",
+        json!({ "speed": 70 }),
+    )?;
+    run_command(
+        &mut app,
+        &mut device,
+        handle,
+        "device.device.get_status",
+        json!({}),
+    )?;
 
-    let handled = wait_for_handled(&mut app, &mut device, handle)?;
-    match &handled {
-        DevicePoll::Handled {
-            request_id,
-            response,
-            events,
-            ..
-        } => println!(
-            "device handled: request_id={request_id} ok={} events={}",
-            response.is_ok(),
-            events.len()
-        ),
-        other => return Err(format!("expected handled request, got {other:?}").into()),
-    }
-
-    match next_app_message(&mut app, &mut device, handle)? {
-        AppMessage::Response {
-            request_id,
-            response,
-        } => match response.result {
-            ResponseResult::Ok(value) => {
-                println!("device -> MQTT -> app response: request_id={request_id} ok={value}");
-            }
-            ResponseResult::Err(error) => {
-                return Err(format!("jog was rejected: {error:?}").into());
-            }
-        },
-        other => return Err(format!("expected response, got {other:?}").into()),
-    }
-
-    match next_app_message(&mut app, &mut device, handle)? {
-        AppMessage::Event { method, params } => {
-            println!(
-                "device -> MQTT -> app event: method={} params={params}",
-                method.as_str()
-            );
-        }
-        other => return Err(format!("expected event, got {other:?}").into()),
-    }
-
-    let machine = device.behavior().machine();
     println!(
-        "virtual machine: state={} position=({}, {}, {})",
-        machine.state, machine.x, machine.y, machine.z
+        "final state: job_phase={} machine_state={} fan={}",
+        device.behavior().job().phase,
+        device.behavior().machine().state,
+        device.behavior().peripherals().fan_speed,
     );
 
     app.close(handle)?;
     device.close()?;
+    Ok(())
+}
+
+fn run_command(
+    app: &mut AppSdk,
+    device: &mut DeviceRuntime<VirtualIo>,
+    handle: DeviceHandle,
+    method: &str,
+    params: Value,
+) -> Result<(), Box<dyn Error>> {
+    let request_id = app.send(handle, method, params)?;
+    println!("app -> MQTT -> device: {method} request_id={request_id}");
+
+    let handled = wait_for_handled(app, device, handle)?;
+    let expected_events = match &handled {
+        DevicePoll::Handled {
+            request_id: observed,
+            response,
+            events,
+            ..
+        } => {
+            if *observed != request_id || !response.is_ok() {
+                return Err(format!("device rejected {method}: {response:?}").into());
+            }
+            events.len()
+        }
+        other => return Err(format!("expected handled request, got {other:?}").into()),
+    };
+
+    match next_app_message(app, device, handle)? {
+        AppMessage::Response {
+            request_id: observed,
+            response,
+        } if observed == request_id => match response.result {
+            ResponseResult::Ok(value) => {
+                println!("device -> MQTT -> app response: request_id={observed} ok={value}")
+            }
+            ResponseResult::Err(error) => {
+                return Err(format!("{method} returned an error: {error:?}").into())
+            }
+        },
+        other => return Err(format!("expected response first, got {other:?}").into()),
+    }
+
+    for _ in 0..expected_events {
+        match next_app_message(app, device, handle)? {
+            AppMessage::Event { method, params } => {
+                println!(
+                    "device -> MQTT -> app event: request_id={request_id} method={} params={params}",
+                    method.as_str()
+                );
+            }
+            other => return Err(format!("expected event, got {other:?}").into()),
+        }
+    }
     Ok(())
 }
 

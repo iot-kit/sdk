@@ -14,4 +14,4 @@ mod virtual_io;
 
 pub use behavior::{AppliedRequest, BehaviorError, DeviceBehavior};
 pub use runtime::{DevicePoll, DeviceRuntime};
-pub use virtual_io::{MachineState, VirtualIo};
+pub use virtual_io::{FixtureState, JobState, MachineState, PeripheralState, VirtualIo};

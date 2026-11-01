@@ -4,12 +4,12 @@ mod mqtt_broker;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use iot_app::{AppMessage, AppSdk};
+use iot_app::{AppMessage, AppSdk, DeviceHandle};
 use iot_common::{MqttConfig, MqttTransport, ReconnectPolicy, Session};
 use iot_device::{DevicePoll, DeviceRuntime, VirtualIo};
 use iot_proto_core::{Addr, ResponseResult};
 use mqtt_broker::MockMqttBroker;
-use serde_json::json;
+use serde_json::{json, Value};
 
 const APP_ID: &str = "maker-mqtt";
 const DEVICE_ID: &str = "virtual-mqtt";
@@ -17,7 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[test]
-fn method_request_response_and_event_round_trip_over_mqtt() {
+fn job_and_device_requests_round_trip_over_mqtt() {
     let broker = MockMqttBroker::start(APP_ID, DEVICE_ID).unwrap();
     let app_addr = Addr::new("client", APP_ID);
     let device_addr = Addr::new("device", DEVICE_ID);
@@ -50,19 +50,41 @@ fn method_request_response_and_event_round_trip_over_mqtt() {
     );
     device.connect().unwrap();
 
-    let request_id = app
-        .send(
-            handle,
-            "device.jog.start",
-            json!({
-                "axis": "x",
-                "direction": "pos",
-                "feedrate": 1200.0
-            }),
-        )
-        .unwrap();
+    round_trip(
+        &mut app,
+        &mut device,
+        handle,
+        "device.job.download",
+        json!({ "file_url": "https://oss.example/mqtt-job.nc" }),
+        &["device.job.download_progress"],
+    );
+    assert_eq!(device.behavior().job().phase, "downloaded");
 
-    let handled = wait_for_handled(&mut app, &mut device, handle);
+    round_trip(
+        &mut app,
+        &mut device,
+        handle,
+        "device.device.set_fan",
+        json!({ "speed": 70 }),
+        &["device.device.fan_status"],
+    );
+    assert_eq!(device.behavior().peripherals().fan_speed, 70);
+    assert_eq!(device.behavior().applied_count(), 2);
+
+    assert!(app.close(handle).unwrap().is_empty());
+    device.close().unwrap();
+}
+
+fn round_trip(
+    app: &mut AppSdk,
+    device: &mut DeviceRuntime<VirtualIo>,
+    handle: DeviceHandle,
+    method: &str,
+    params: Value,
+    expected_event_methods: &[&str],
+) {
+    let request_id = app.send(handle, method, params).unwrap();
+    let handled = wait_for_handled(app, device, handle);
     match &handled {
         DevicePoll::Handled {
             request_id: observed,
@@ -74,12 +96,18 @@ fn method_request_response_and_event_round_trip_over_mqtt() {
             assert_eq!(*observed, request_id);
             assert!(response.is_ok());
             assert!(behavior_called);
-            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|event| event.method.as_str())
+                    .collect::<Vec<_>>(),
+                expected_event_methods
+            );
         }
         other => panic!("expected handled request, got {other:?}"),
     }
 
-    match next_app_message(&mut app, &mut device, handle) {
+    match next_app_message(app, device, handle) {
         AppMessage::Response {
             request_id: observed,
             response,
@@ -87,8 +115,8 @@ fn method_request_response_and_event_round_trip_over_mqtt() {
             assert_eq!(observed, request_id);
             match response.result {
                 ResponseResult::Ok(value) => {
-                    assert_eq!(value["axis"], "x");
-                    assert_eq!(value["direction"], "pos");
+                    let expected_action = method.rsplit('.').next().unwrap();
+                    assert_eq!(value["accepted"], expected_action);
                 }
                 ResponseResult::Err(error) => panic!("unexpected response error: {error:?}"),
             }
@@ -96,26 +124,26 @@ fn method_request_response_and_event_round_trip_over_mqtt() {
         other => panic!("expected response first, got {other:?}"),
     }
 
-    match next_app_message(&mut app, &mut device, handle) {
-        AppMessage::Event { method, params } => {
-            assert_eq!(method.as_str(), "device.state.report");
-            assert_eq!(params["schema_version"], 0);
-            assert_eq!(params["machine"]["state"], "jogging");
-            assert_eq!(params["machine"]["position"]["x"], 0.1);
+    for expected_method in expected_event_methods {
+        match next_app_message(app, device, handle) {
+            AppMessage::Event { method, params } => {
+                assert_eq!(method.as_str(), *expected_method);
+                if *expected_method == "device.job.download_progress" {
+                    assert_eq!(params["percent"], 100);
+                }
+                if *expected_method == "device.device.fan_status" {
+                    assert_eq!(params["speed"], 70);
+                }
+            }
+            other => panic!("expected {expected_method} event, got {other:?}"),
         }
-        other => panic!("expected state event second, got {other:?}"),
     }
-
-    assert_eq!(device.behavior().applied_count(), 1);
-    assert_eq!(device.behavior().machine().state, "jogging");
-    assert!(app.close(handle).unwrap().is_empty());
-    device.close().unwrap();
 }
 
 fn wait_for_handled(
     app: &mut AppSdk,
     device: &mut DeviceRuntime<VirtualIo>,
-    handle: iot_app::DeviceHandle,
+    handle: DeviceHandle,
 ) -> DevicePoll {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -131,7 +159,7 @@ fn wait_for_handled(
 fn next_app_message(
     app: &mut AppSdk,
     device: &mut DeviceRuntime<VirtualIo>,
-    handle: iot_app::DeviceHandle,
+    handle: DeviceHandle,
 ) -> AppMessage {
     let deadline = Instant::now() + TIMEOUT;
     loop {

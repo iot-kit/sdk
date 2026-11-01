@@ -1,10 +1,10 @@
 use std::error::Error;
 
-use iot_app::{AppMessage, AppSdk};
+use iot_app::{AppMessage, AppSdk, DeviceHandle};
 use iot_common::{LoopbackBus, ReconnectPolicy, Session};
-use iot_device::{DeviceRuntime, VirtualIo};
+use iot_device::{DevicePoll, DeviceRuntime, VirtualIo};
 use iot_proto_core::{Addr, ResponseResult};
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let bus = LoopbackBus::new();
@@ -19,9 +19,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut device = DeviceRuntime::new(
         Session::new(
-            device_addr,
+            device_addr.clone(),
             app_addr,
-            Box::new(bus.transport(Addr::new("device", "virtual-001"))),
+            Box::new(bus.transport(device_addr)),
             ReconnectPolicy::default(),
         ),
         iot_proto_classical::router(),
@@ -29,57 +29,119 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     device.connect()?;
 
-    let request_id = app.send(
+    run_command(
+        &mut app,
+        &mut device,
         handle,
         "device.jog.start",
-        json!({
-            "axis": "x",
-            "direction": "pos",
-            "feedrate": 1200.0
-        }),
+        json!({ "axis": "x", "direction": "+", "feedrate": 1200.0 }),
     )?;
-    println!("app -> device: device.jog.start request_id={request_id}");
+    run_command(
+        &mut app,
+        &mut device,
+        handle,
+        "device.jog.stop",
+        json!({ "axis": "x" }),
+    )?;
+    run_command(
+        &mut app,
+        &mut device,
+        handle,
+        "device.job.download",
+        json!({ "file_url": "https://oss.example/virtual-job.nc" }),
+    )?;
+    run_command(&mut app, &mut device, handle, "device.job.load", json!({}))?;
+    run_command(&mut app, &mut device, handle, "device.job.start", json!({}))?;
+    run_command(
+        &mut app,
+        &mut device,
+        handle,
+        "device.device.set_fan",
+        json!({ "speed": 70 }),
+    )?;
+    run_command(
+        &mut app,
+        &mut device,
+        handle,
+        "device.device.get_status",
+        json!({}),
+    )?;
+
+    println!(
+        "final state: job_phase={} machine_state={} position=({}, {}, {}) fan={} light_on={}",
+        device.behavior().job().phase,
+        device.behavior().machine().state,
+        device.behavior().machine().x,
+        device.behavior().machine().y,
+        device.behavior().machine().z,
+        device.behavior().peripherals().fan_speed,
+        device.behavior().peripherals().light_on,
+    );
+
+    app.close(handle)?;
+    device.close()?;
+    Ok(())
+}
+
+fn run_command(
+    app: &mut AppSdk,
+    device: &mut DeviceRuntime<VirtualIo>,
+    handle: DeviceHandle,
+    method: &str,
+    params: Value,
+) -> Result<(), Box<dyn Error>> {
+    let request_id = app.send(handle, method, params)?;
+    println!("app -> device: {method} request_id={request_id}");
 
     let handled = device
         .poll()?
-        .ok_or("virtual device did not receive the jog request")?;
-    println!("device handled: {handled:?}");
-
-    let response = app
-        .recv(handle)?
-        .ok_or("app did not receive the jog response")?;
-    match response {
-        AppMessage::Response {
-            request_id: got,
+        .ok_or_else(|| format!("virtual device did not receive {method}"))?;
+    let expected_events = match &handled {
+        DevicePoll::Handled {
+            request_id: observed,
             response,
-        } => match response.result {
+            events,
+            ..
+        } => {
+            if *observed != request_id || !response.is_ok() {
+                return Err(format!("device rejected {method}: {response:?}").into());
+            }
+            events.len()
+        }
+        other => return Err(format!("expected handled request, got {other:?}").into()),
+    };
+
+    match app
+        .recv(handle)?
+        .ok_or_else(|| format!("app did not receive response for {method}"))?
+    {
+        AppMessage::Response {
+            request_id: observed,
+            response,
+        } if observed == request_id => match response.result {
             ResponseResult::Ok(value) => {
-                println!("device -> app response: request_id={got} ok={value}");
+                println!("device -> app response: request_id={observed} ok={value}")
             }
             ResponseResult::Err(error) => {
-                return Err(format!("jog was rejected: {error:?}").into());
+                return Err(format!("{method} returned an error: {error:?}").into())
             }
         },
-        other => return Err(format!("expected jog response, got {other:?}").into()),
+        other => return Err(format!("expected response first, got {other:?}").into()),
     }
 
-    let event = app
-        .recv(handle)?
-        .ok_or("app did not receive the state event")?;
-    match event {
-        AppMessage::Event { method, params } => {
-            println!(
-                "device -> app event: method={} params={params}",
-                method.as_str()
-            );
+    for _ in 0..expected_events {
+        match app
+            .recv(handle)?
+            .ok_or_else(|| format!("app did not receive all events for {method}"))?
+        {
+            AppMessage::Event { method, params } => {
+                println!(
+                    "device -> app event: request_id={request_id} method={} params={params}",
+                    method.as_str()
+                );
+            }
+            other => return Err(format!("expected event, got {other:?}").into()),
         }
-        other => return Err(format!("expected state event, got {other:?}").into()),
     }
-
-    let machine = device.behavior().machine();
-    println!(
-        "virtual machine: state={} position=({}, {}, {})",
-        machine.state, machine.x, machine.y, machine.z
-    );
     Ok(())
 }
