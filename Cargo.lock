@@ -201,6 +201,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "iot-device-ffi"
+version = "0.1.0"
+dependencies = [
+ "iot-common",
+ "iot-device",
+ "iot-proto-classical",
+ "iot-proto-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "iot-proto-classical"
 version = "0.1.0"
 dependencies = [
