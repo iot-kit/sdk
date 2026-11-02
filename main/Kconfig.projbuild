@@ -1,0 +1,83 @@
+menu "IoT Kit M0 board"
+
+    config IOTKIT_LCD_MOSI
+        int "LCD/touch SPI MOSI GPIO"
+        default 11
+
+    config IOTKIT_LCD_MISO
+        int "LCD/touch SPI MISO GPIO"
+        default 13
+
+    config IOTKIT_LCD_SCLK
+        int "LCD/touch SPI SCLK GPIO"
+        default 12
+
+    config IOTKIT_LCD_CS
+        int "ILI9341 CS GPIO"
+        default 10
+
+    config IOTKIT_LCD_DC
+        int "ILI9341 DC GPIO"
+        default 5
+
+    config IOTKIT_LCD_RST
+        int "ILI9341 RST GPIO"
+        default 4
+
+    config IOTKIT_LCD_BL
+        int "LCD backlight GPIO"
+        default 6
+
+    config IOTKIT_LCD_WIDTH
+        int "LCD width in pixels"
+        default 240
+
+    config IOTKIT_LCD_HEIGHT
+        int "LCD height in pixels"
+        default 320
+
+    config IOTKIT_LCD_PIXEL_CLOCK_HZ
+        int "LCD SPI pixel clock in Hz"
+        default 20000000
+
+    config IOTKIT_LCD_INVERT
+        bool "Enable LCD color inversion"
+        default n
+
+    config IOTKIT_LCD_BL_ACTIVE_LOW
+        bool "LCD backlight is active low"
+        default n
+
+    config IOTKIT_TOUCH_CS
+        int "XPT2046 CS GPIO"
+        default 7
+
+    config IOTKIT_TOUCH_IRQ
+        int "XPT2046 IRQ GPIO (active low)"
+        default 8
+
+    config IOTKIT_TOUCH_SPI_CLOCK_HZ
+        int "XPT2046 SPI clock in Hz"
+        default 1000000
+
+    config IOTKIT_TOUCH_RAW_MIN
+        int "XPT2046 raw coordinate minimum"
+        default 200
+
+    config IOTKIT_TOUCH_RAW_MAX
+        int "XPT2046 raw coordinate maximum"
+        default 3900
+
+    config IOTKIT_TOUCH_SWAP_XY
+        bool "Swap touch X and Y axes"
+        default n
+
+    config IOTKIT_TOUCH_INVERT_X
+        bool "Invert touch X axis"
+        default n
+
+    config IOTKIT_TOUCH_INVERT_Y
+        bool "Invert touch Y axis"
+        default n
+
+endmenu
