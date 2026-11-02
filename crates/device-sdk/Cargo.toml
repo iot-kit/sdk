@@ -29,3 +29,8 @@ path = "examples/virtual_device.rs"
 name = "virtual-mqtt-device"
 path = "examples/virtual_mqtt_device.rs"
 required-features = ["mqtt"]
+
+[[example]]
+name = "virtual-device-remote"
+path = "examples/virtual_device_remote.rs"
+required-features = ["mqtt"]
