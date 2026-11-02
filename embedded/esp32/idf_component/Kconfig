@@ -1,0 +1,7 @@
+menu "iot_device_ffi"
+
+    config IOT_DEVICE_FFI_ENABLED
+        bool "Link the prebuilt iot-device-ffi static library"
+        default y
+
+endmenu
