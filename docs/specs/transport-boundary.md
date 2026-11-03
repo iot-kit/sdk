@@ -42,4 +42,4 @@ FFI 链接和启动路径，不能宣称联网或 MQTT 闭环已经通过。
 5. 网络失败、未配置、连接中和协议错误必须可区分，不能用在线文案掩盖。
 
 具体 C ABI 名称、结构体布局和错误码以
-[`iot_device.h`](../../../sdk/crates/device-ffi/include/iot_device.h) 为准。
+[`iot_device.h`](../../../sdk/device-ffi/include/iot_device.h) 为准。
