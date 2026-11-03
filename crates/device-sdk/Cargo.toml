@@ -34,3 +34,8 @@ required-features = ["mqtt"]
 name = "virtual-device-remote"
 path = "examples/virtual_device_remote.rs"
 required-features = ["mqtt"]
+
+[[example]]
+name = "iot-panel"
+path = "examples/iot_panel.rs"
+required-features = ["mqtt"]
