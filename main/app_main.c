@@ -4,6 +4,7 @@
 #include "display.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "touch.h"
@@ -11,6 +12,8 @@
 #include "ui.h"
 
 static const char *TAG = "app";
+
+#define STATUS_REFRESH_MS 200
 
 static void wait_after_fatal_error(void)
 {
@@ -69,7 +72,10 @@ void app_main(void)
     display_backlight(true);
     ESP_LOGI(TAG, "status page visible; touch diagnostics are active");
 
+    uint64_t next_display_us =
+        (uint64_t)esp_timer_get_time() + STATUS_REFRESH_MS * 1000ULL;
     while (true) {
+        bool refresh_now = false;
         if (touch_ready) {
             err = touch_poll(&touch);
             if (err != ESP_OK) {
@@ -80,19 +86,21 @@ void app_main(void)
                 } else {
                     transport_note_touch_release();
                 }
-
-                transport_get_status(&transport);
-                err = present_status(&transport, &touch);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "display update failed: %s",
-                             esp_err_to_name(err));
-                } else {
-                    ESP_LOGI(TAG, "display updated: %s", transport.last_event);
-                }
+                refresh_now = true;
             }
         }
 
         transport_tick();
+        const uint64_t now_us = (uint64_t)esp_timer_get_time();
+        if (refresh_now || now_us >= next_display_us) {
+            next_display_us = now_us + STATUS_REFRESH_MS * 1000ULL;
+            transport_get_status(&transport);
+            err = present_status(&transport, &touch);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "display update failed: %s",
+                         esp_err_to_name(err));
+            }
+        }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
