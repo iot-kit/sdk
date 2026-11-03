@@ -1,3 +1,5 @@
+#![cfg(feature = "mqtt")]
+
 #[path = "../examples/support/mqtt_broker/mod.rs"]
 mod mqtt_broker;
 
