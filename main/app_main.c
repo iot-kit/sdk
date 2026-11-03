@@ -47,7 +47,12 @@ void app_main(void)
         wait_after_fatal_error();
     }
 
-    transport_init();
+    err = transport_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "transport initialization failed: %s",
+                 esp_err_to_name(err));
+        transport_set_event("TRANSPORT INIT FAILED");
+    }
     const bool touch_ready = touch_init() == ESP_OK;
     if (!touch_ready) {
         ESP_LOGE(TAG, "touch initialization failed");

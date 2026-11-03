@@ -160,7 +160,6 @@ static uint16_t link_color(iotkit_link_state_t state)
     case IOTKIT_LINK_ERROR:
         return COLOR_RED;
     case IOTKIT_LINK_NOT_CONFIGURED:
-    case IOTKIT_LINK_STUB:
     case IOTKIT_LINK_OFFLINE:
     default:
         return COLOR_AMBER;

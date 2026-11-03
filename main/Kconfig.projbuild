@@ -90,3 +90,56 @@ menu "IoT Kit M0 board"
         default n
 
 endmenu
+
+menu "IoT Kit M1 connectivity"
+
+    config IOTKIT_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+        help
+            Local-only WiFi SSID. Set this through idf.py menuconfig or a
+            separate untracked sdkconfig. Do not commit site credentials.
+
+    config IOTKIT_WIFI_PASSWORD
+        string "WiFi password"
+        default ""
+        help
+            Local-only WiFi password. Leave empty only when the AP is open.
+
+    config IOTKIT_MQTT_BROKER_URI
+        string "MQTT broker URI"
+        default ""
+        help
+            Complete broker URI such as mqtt://192.0.2.10:1883. This value is
+            stored in the generated sdkconfig, which is intentionally ignored.
+
+    config IOTKIT_MQTT_DEVICE_ID
+        string "Protocol device ID"
+        default "A"
+        help
+            Logical device ID used by the Frame and MQTT contracts. This is
+            separate from the board_info MCU-derived hardware ID.
+
+    config IOTKIT_MQTT_APP_ID
+        string "Protocol app ID"
+        default "A"
+        help
+            Client ID used as the FFI session target and cloud relay app ID.
+
+    config IOTKIT_MQTT_DEVICE_PASSWORD
+        string "MQTT device password"
+        default ""
+        help
+            Local-only password for principal device:<device ID>. It is stored
+            in the ignored generated sdkconfig and must never be committed.
+
+    config IOTKIT_TRANSPORT_MAX_FRAME_BYTES
+        int "Maximum MQTT Frame JSON bytes"
+        default 16384
+        range 1024 65536
+        help
+            Upper bound for one downlink Frame JSON accepted by the device.
+            The SDK protocol limit is larger, but this keeps event-task memory
+            bounded on the embedded target.
+
+endmenu
