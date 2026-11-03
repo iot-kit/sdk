@@ -5,6 +5,7 @@
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "display.h"
@@ -14,10 +15,10 @@
 #define XPT2046_CMD_Y 0x90
 #define XPT2046_CMD_Z1 0xb0
 #define XPT2046_CMD_Z2 0xc0
-#define XPT2046_MIN_PRESSURE 20
 #define XPT2046_SAMPLE_COUNT 5
-#define XPT2046_DIAG_SAMPLE_MS 100
-#define XPT2046_DIAG_LOG_MS 200
+#define XPT2046_ACTIVE_SAMPLE_MS 20
+#define XPT2046_FALLBACK_SAMPLE_MS 200
+#define XPT2046_DEBOUNCE_MS 40
 #define XPT2046_DIAG_CLOCK_HZ 500000
 
 #ifdef CONFIG_IOTKIT_TOUCH_SWAP_XY
@@ -39,6 +40,7 @@
 #endif
 
 static const char *TAG = "touch";
+
 static spi_device_handle_t s_touch_spi;
 static bool s_last_pressed;
 static int16_t s_last_x;
@@ -52,7 +54,10 @@ static uint8_t s_last_y_rx[3];
 static uint8_t s_last_z1_rx[3];
 static uint8_t s_last_z2_rx[3];
 static uint64_t s_last_sample_us;
-static uint64_t s_last_log_us;
+static bool s_debounce_candidate;
+static bool s_debounce_candidate_active;
+static uint64_t s_debounce_started_us;
+static volatile bool s_irq_pending;
 
 static esp_err_t xpt2046_read_on(spi_device_handle_t device, uint8_t command,
                                  uint16_t *value, uint8_t rx_buf[3])
@@ -150,6 +155,12 @@ static void log_spi_sanity(spi_device_handle_t device, uint32_t clock_hz)
     }
 }
 
+static void IRAM_ATTR touch_irq_isr(void *arg)
+{
+    (void)arg;
+    s_irq_pending = true;
+}
+
 static bool read_position(touch_state_t *state)
 {
     uint16_t z1 = 0;
@@ -186,7 +197,7 @@ static bool read_position(touch_state_t *state)
     state->z2 = z2;
     state->raw_x = (uint16_t)(sum_x / XPT2046_SAMPLE_COUNT);
     state->raw_y = (uint16_t)(sum_y / XPT2046_SAMPLE_COUNT);
-    if (z1 < XPT2046_MIN_PRESSURE || !raw_in_range(state->raw_x) ||
+    if (z1 < CONFIG_IOTKIT_TOUCH_MIN_Z1 || !raw_in_range(state->raw_x) ||
         !raw_in_range(state->raw_y)) {
         return false;
     }
@@ -233,6 +244,19 @@ esp_err_t touch_init(void)
         return err;
     }
 
+    err = gpio_install_isr_service(0);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+    err = gpio_isr_handler_add(CONFIG_IOTKIT_TOUCH_IRQ, touch_irq_isr, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = gpio_set_intr_type(CONFIG_IOTKIT_TOUCH_IRQ, GPIO_INTR_ANYEDGE);
+    if (err != ESP_OK) {
+        return err;
+    }
+
     err = add_touch_device(CONFIG_IOTKIT_TOUCH_SPI_CLOCK_HZ, &s_touch_spi);
     if (err != ESP_OK) {
         return err;
@@ -270,7 +294,7 @@ esp_err_t touch_init(void)
         }
     }
 
-    ESP_LOGI(TAG, "PLEASE TOUCH THE SCREEN NOW");
+    ESP_LOGI(TAG, "TOUCH DIAG ready: press and release any corner");
     return ESP_OK;
 }
 
@@ -284,6 +308,13 @@ esp_err_t touch_poll(touch_state_t *state)
     }
 
     const uint64_t now_us = (uint64_t)esp_timer_get_time();
+    const bool irq_active =
+        gpio_get_level(CONFIG_IOTKIT_TOUCH_IRQ) == 0;
+    const uint32_t sample_interval_ms =
+        (irq_active || s_debounce_candidate_active)
+            ? XPT2046_ACTIVE_SAMPLE_MS
+            : XPT2046_FALLBACK_SAMPLE_MS;
+
     touch_state_t current = {
         .pressed = s_last_pressed,
         .x = s_last_x,
@@ -299,13 +330,15 @@ esp_err_t touch_poll(touch_state_t *state)
     memcpy(current.z1_rx, s_last_z1_rx, sizeof(current.z1_rx));
     memcpy(current.z2_rx, s_last_z2_rx, sizeof(current.z2_rx));
 
-    if (s_last_sample_us == 0 ||
+    if (s_irq_pending || s_last_sample_us == 0 ||
         now_us - s_last_sample_us >=
-            (uint64_t)XPT2046_DIAG_SAMPLE_MS * 1000ULL) {
-        current.pressed = read_position(&current);
+            (uint64_t)sample_interval_ms * 1000ULL) {
+        s_irq_pending = false;
+        const bool sample_pressed = read_position(&current);
+        current.irq_level = gpio_get_level(CONFIG_IOTKIT_TOUCH_IRQ);
         s_last_sample_us = now_us;
 
-        if (current.pressed) {
+        if (sample_pressed) {
             s_last_x = current.x;
             s_last_y = current.y;
         }
@@ -318,37 +351,43 @@ esp_err_t touch_poll(touch_state_t *state)
         memcpy(s_last_z1_rx, current.z1_rx, sizeof(s_last_z1_rx));
         memcpy(s_last_z2_rx, current.z2_rx, sizeof(s_last_z2_rx));
 
-        current.just_pressed = current.pressed && !s_last_pressed;
-        current.just_released = !current.pressed && s_last_pressed;
-        s_last_pressed = current.pressed;
-
-        if (s_last_log_us == 0 ||
-            now_us - s_last_log_us >=
-                (uint64_t)XPT2046_DIAG_LOG_MS * 1000ULL) {
-            ESP_LOGI(
-                TAG,
-                "irq=%d raw_x=%u raw_y=%u z1=%u z2=%u pressed=%d "
-                "spi_x=%02x %02x %02x spi_y=%02x %02x %02x "
-                "spi_z1=%02x %02x %02x spi_z2=%02x %02x %02x",
-                current.irq_level, current.raw_x, current.raw_y, current.z1,
-                current.z2, current.pressed, current.x_rx[0],
-                current.x_rx[1], current.x_rx[2], current.y_rx[0],
-                current.y_rx[1], current.y_rx[2], current.z1_rx[0],
-                current.z1_rx[1], current.z1_rx[2], current.z2_rx[0],
-                current.z2_rx[1], current.z2_rx[2]);
-            s_last_log_us = now_us;
+        if (sample_pressed == s_last_pressed) {
+            s_debounce_candidate_active = false;
+        } else {
+            if (!s_debounce_candidate_active ||
+                sample_pressed != s_debounce_candidate) {
+                s_debounce_candidate = sample_pressed;
+                s_debounce_candidate_active = true;
+                s_debounce_started_us = now_us;
+            } else if (now_us - s_debounce_started_us >=
+                       (uint64_t)XPT2046_DEBOUNCE_MS * 1000ULL) {
+                s_last_pressed = sample_pressed;
+                s_debounce_candidate_active = false;
+                current.pressed = sample_pressed;
+                current.just_pressed = sample_pressed;
+                current.just_released = !sample_pressed;
+            }
         }
     }
 
     if (current.just_pressed) {
+#ifdef CONFIG_IOTKIT_TOUCH_DIAG_LOG_TRANSITIONS
         ESP_LOGI(TAG,
-                 "TOUCH PRESS raw_x=%u raw_y=%u z1=%u z2=%u mapped=%d,%d",
+                 "TOUCH STATE pressed=1 raw_x=%u raw_y=%u z1=%u z2=%u "
+                 "irq=%d mapped_x=%d mapped_y=%d",
                  current.raw_x, current.raw_y, current.z1, current.z2,
-                 current.x, current.y);
+                 current.irq_level, current.x, current.y);
+#endif
     } else if (current.just_released) {
+#ifdef CONFIG_IOTKIT_TOUCH_DIAG_LOG_TRANSITIONS
         ESP_LOGI(TAG,
-                 "TOUCH RELEASE last_raw_x=%u last_raw_y=%u last=%d,%d",
-                 s_last_raw_x, s_last_raw_y, s_last_x, s_last_y);
+                 "TOUCH STATE pressed=0 raw_x=%u raw_y=%u z1=%u z2=%u "
+                 "irq=%d mapped_x=%d mapped_y=%d last_raw_x=%u "
+                 "last_raw_y=%u last_mapped_x=%d last_mapped_y=%d",
+                 current.raw_x, current.raw_y, current.z1, current.z2,
+                 current.irq_level, current.x, current.y, s_last_raw_x,
+                 s_last_raw_y, s_last_x, s_last_y);
+#endif
         current.x = s_last_x;
         current.y = s_last_y;
         current.raw_x = s_last_raw_x;

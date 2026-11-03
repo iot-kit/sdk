@@ -60,13 +60,18 @@ menu "IoT Kit M0 board"
         int "XPT2046 SPI clock in Hz"
         default 1000000
 
+    config IOTKIT_TOUCH_MIN_Z1
+        int "XPT2046 minimum Z1 value for a pressed sample"
+        default 80
+        range 0 4095
+
     config IOTKIT_TOUCH_RAW_MIN
         int "XPT2046 raw coordinate minimum"
-        default 200
+        default 500
 
     config IOTKIT_TOUCH_RAW_MAX
         int "XPT2046 raw coordinate maximum"
-        default 3900
+        default 3800
 
     config IOTKIT_TOUCH_SWAP_XY
         bool "Swap touch X and Y axes"
@@ -78,6 +83,10 @@ menu "IoT Kit M0 board"
 
     config IOTKIT_TOUCH_INVERT_Y
         bool "Invert touch Y axis"
+        default n
+
+    config IOTKIT_TOUCH_DIAG_LOG_TRANSITIONS
+        bool "Log touch press/release transition samples"
         default n
 
 endmenu
