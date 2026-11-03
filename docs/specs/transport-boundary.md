@@ -6,7 +6,8 @@
 连接参数来自本地生成的、被 Git 忽略的 `sdkconfig`。
 
 ```text
-WiFi: 配置后连接，断线后按 5 秒间隔重试
+WiFi: 状态页首帧显示后启动独立 worker；连接超时 15 秒，
+      失败后按 2/4/8/16/30 秒退避
 MQTT: 获取 IP 后启动，订阅 iot/<device>/down
 Uplink: iot/<device>/up
 FFI: iot_device_new / feed_rx / tick / poll_tx
@@ -16,8 +17,10 @@ FFI: iot_device_new / feed_rx / tick / poll_tx
 
 - `transport_feed_rx(data, length)` 接收一个完整 Frame JSON，并复制到有界
   接收队列；协议解码、请求响应和事件生成由 Rust FFI 完成。
-- `transport_tick()` 推进 WiFi/MQTT 状态、把队列交给 FFI 并把 FFI 产生的
-  Frame 发布到 uplink topic。
+- `transport_start_network()` 在状态页首帧呈现后创建 `wifi-mgr` worker。
+  WiFi 重连、连接超时和指数退避由该 worker 负责。
+- `transport_tick()` 根据 WiFi 状态停止或启动 MQTT，把接收队列交给 FFI，
+  并把 FFI 产生的 Frame 发布到 uplink topic。
 - MQTT 用户名为 `device:<device ID>`，client ID 为
   `device-<device ID>`。设备 ID、app ID 和凭据都在 `Kconfig.projbuild`
   中配置。
@@ -27,8 +30,8 @@ FFI: iot_device_new / feed_rx / tick / poll_tx
   返回 `ESP_ERR_NOT_SUPPORTED`，不会启动联网路径。
 
 当前本地配置没有 WiFi SSID 和 MQTT broker URI，因此真机启动会显示
-`WIFI NOT CONFIGURED` / `MQTT NOT CONFIGURED`。目前只能确认固件构建、
-FFI 链接和启动路径，不能宣称联网或 MQTT 闭环已经通过。
+`NO SSID CONFIGURED` / `BROKER NOT CONFIGURED`。设备会停留在离线路径并
+记录退避重试，不会发起真实 WiFi 连接。联网和 MQTT 闭环仍未经真机验证。
 
 ## 接入约束
 

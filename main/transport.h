@@ -27,6 +27,8 @@ typedef struct {
     uint32_t rx_frames;
     uint32_t tx_frames;
     char ip_address[IOTKIT_TRANSPORT_IP_LEN];
+    char wifi_detail[IOTKIT_TRANSPORT_DETAIL_LEN];
+    char mqtt_detail[IOTKIT_TRANSPORT_DETAIL_LEN];
     char last_command[IOTKIT_TRANSPORT_DETAIL_LEN];
     char last_response[IOTKIT_TRANSPORT_DETAIL_LEN];
     char last_error[IOTKIT_TRANSPORT_ERROR_LEN];
@@ -34,6 +36,7 @@ typedef struct {
 } transport_status_t;
 
 esp_err_t transport_init(void);
+esp_err_t transport_start_network(void);
 void transport_get_status(transport_status_t *status);
 const char *transport_link_text(iotkit_link_state_t state);
 void transport_note_touch_press(int16_t x, int16_t y);

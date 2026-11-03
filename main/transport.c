@@ -28,12 +28,14 @@ static const char *TAG = "transport";
 
 #define RX_QUEUE_DEPTH 8
 #define MQTT_WORK_BUFFER_BYTES 2048
-#define WIFI_CONNECT_RETRY_MS 5000
+#define WIFI_RETRY_INITIAL_MS 2000U
+#define WIFI_RETRY_MAX_MS 30000U
+#define WIFI_CONNECT_TIMEOUT_MS 15000U
+#define WIFI_TASK_STACK_BYTES 4096
 #define TRANSPORT_MAX_ID_LEN 128
 
-#define WIFI_STARTED_BIT BIT0
-#define WIFI_GOT_IP_BIT BIT1
-#define WIFI_DISCONNECTED_BIT BIT2
+#define WIFI_GOT_IP_BIT BIT0
+#define WIFI_DISCONNECTED_BIT BIT1
 
 typedef struct {
     uint8_t *data;
@@ -56,6 +58,7 @@ static esp_netif_t *s_station_netif;
 static esp_event_handler_instance_t s_wifi_handler;
 static esp_event_handler_instance_t s_ip_handler;
 static esp_mqtt_client_handle_t s_mqtt;
+static TaskHandle_t s_network_task;
 #ifdef CONFIG_IOT_DEVICE_FFI_ENABLED
 static iot_device *s_device;
 #endif
@@ -64,10 +67,8 @@ static char s_down_topic[TRANSPORT_MAX_ID_LEN + 16];
 static char s_up_topic[TRANSPORT_MAX_ID_LEN + 14];
 static char s_principal[TRANSPORT_MAX_ID_LEN + 8];
 static char s_client_id[TRANSPORT_MAX_ID_LEN + 8];
-static bool s_network_started;
 static bool s_mqtt_configured;
 static bool s_transport_initialized;
-static uint64_t s_next_wifi_connect_ms;
 
 #ifdef CONFIG_IOT_DEVICE_FFI_ENABLED
 static void status_format(char *destination, size_t capacity,
@@ -102,6 +103,8 @@ static void set_error(const char *message)
                         ? IOTKIT_LINK_NOT_CONFIGURED
                         : s_status.wifi;
     s_status.mqtt = IOTKIT_LINK_ERROR;
+    set_status_message(s_status.mqtt_detail, sizeof(s_status.mqtt_detail),
+                       message);
     set_status_message(s_status.last_error, sizeof(s_status.last_error),
                        message);
     set_status_message(s_status.last_event, sizeof(s_status.last_event),
@@ -243,34 +246,64 @@ static bool attach_ffi(void)
 }
 #endif
 
-static void set_link_state(bool wifi, iotkit_link_state_t state)
+static void set_link_state(bool wifi, iotkit_link_state_t state,
+                           const char *detail)
 {
     xSemaphoreTake(s_status_lock, portMAX_DELAY);
     if (wifi) {
         s_status.wifi = state;
+        if (detail != NULL) {
+            set_status_message(s_status.wifi_detail,
+                               sizeof(s_status.wifi_detail), detail);
+        }
     } else {
         s_status.mqtt = state;
+        if (detail != NULL) {
+            set_status_message(s_status.mqtt_detail,
+                               sizeof(s_status.mqtt_detail), detail);
+        }
     }
     xSemaphoreGive(s_status_lock);
+}
+
+static const char *wifi_disconnect_reason(int reason)
+{
+    switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND:
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+        return "CONNECT FAILED (NO AP)";
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+        return "CONNECT FAILED (AUTH)";
+    case WIFI_REASON_BEACON_TIMEOUT:
+        return "CONNECTION LOST";
+    case WIFI_REASON_CONNECTION_FAIL:
+    default:
+        return "WIFI DISCONNECTED";
+    }
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
     (void)arg;
-    (void)event_data;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        set_link_state(true, IOTKIT_LINK_CONNECTING);
         transport_set_event("WIFI STARTED");
-        xEventGroupSetBits(s_network_events, WIFI_STARTED_BIT);
     } else if (event_base == WIFI_EVENT &&
                event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        set_link_state(true, IOTKIT_LINK_OFFLINE);
-        set_link_state(false, IOTKIT_LINK_OFFLINE);
+        const wifi_event_sta_disconnected_t *event =
+            (const wifi_event_sta_disconnected_t *)event_data;
+        const int reason = event != NULL ? event->reason : 0;
+        const char *detail = wifi_disconnect_reason(reason);
+
+        set_link_state(true, IOTKIT_LINK_OFFLINE, detail);
+        set_link_state(false, IOTKIT_LINK_OFFLINE, "WIFI DISCONNECTED");
         xSemaphoreTake(s_status_lock, portMAX_DELAY);
         s_status.ip_address[0] = '\0';
         xSemaphoreGive(s_status_lock);
         transport_set_event("WIFI DISCONNECTED");
+        ESP_LOGW(TAG, "WiFi disconnected reason=%d", reason);
         xEventGroupClearBits(s_network_events, WIFI_GOT_IP_BIT);
         xEventGroupSetBits(s_network_events, WIFI_DISCONNECTED_BIT);
     }
@@ -293,6 +326,8 @@ static void ip_event_handler(void *arg, esp_event_base_t event_base,
     s_status.wifi = IOTKIT_LINK_ONLINE;
     set_status_message(s_status.ip_address, sizeof(s_status.ip_address),
                        address);
+    snprintf(s_status.wifi_detail, sizeof(s_status.wifi_detail), "IP %s",
+             address);
     xSemaphoreGive(s_status_lock);
     transport_set_event("WIFI GOT IP");
     xEventGroupClearBits(s_network_events, WIFI_DISCONNECTED_BIT);
@@ -327,7 +362,7 @@ static void mqtt_event_handler(void *arg, esp_event_base_t event_base,
 
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED: {
-        set_link_state(false, IOTKIT_LINK_ONLINE);
+        set_link_state(false, IOTKIT_LINK_ONLINE, "BROKER CONNECTED");
         xSemaphoreTake(s_status_lock, portMAX_DELAY);
         s_status.last_error[0] = '\0';
         xSemaphoreGive(s_status_lock);
@@ -339,7 +374,7 @@ static void mqtt_event_handler(void *arg, esp_event_base_t event_base,
         break;
     }
     case MQTT_EVENT_DISCONNECTED:
-        set_link_state(false, IOTKIT_LINK_OFFLINE);
+        set_link_state(false, IOTKIT_LINK_OFFLINE, "MQTT DISCONNECTED");
         transport_set_event("MQTT DISCONNECTED");
         free_rx_assembly();
         break;
@@ -412,7 +447,7 @@ static void mqtt_event_handler(void *arg, esp_event_base_t event_base,
     case MQTT_EVENT_PUBLISHED:
         break;
     case MQTT_EVENT_BEFORE_CONNECT:
-        set_link_state(false, IOTKIT_LINK_CONNECTING);
+        set_link_state(false, IOTKIT_LINK_CONNECTING, "CONNECTING");
         transport_set_event("MQTT CONNECTING");
         break;
     default:
@@ -495,9 +530,6 @@ static esp_err_t start_network(void)
         return err;
     }
 
-    s_network_started = true;
-    set_link_state(true, IOTKIT_LINK_CONNECTING);
-    set_link_state(false, IOTKIT_LINK_OFFLINE);
     return ESP_OK;
 }
 
@@ -549,7 +581,7 @@ static esp_err_t start_mqtt(void)
         return err;
     }
 
-    set_link_state(false, IOTKIT_LINK_CONNECTING);
+    set_link_state(false, IOTKIT_LINK_CONNECTING, "CONNECTING");
     transport_set_event("MQTT STARTED");
     return ESP_OK;
 }
@@ -562,24 +594,101 @@ static void stop_mqtt(void)
     esp_mqtt_client_stop(s_mqtt);
     esp_mqtt_client_destroy(s_mqtt);
     s_mqtt = NULL;
-    set_link_state(false, IOTKIT_LINK_OFFLINE);
+    set_link_state(false, IOTKIT_LINK_OFFLINE, "WIFI LOST");
     free_rx_assembly();
 }
 
-static void note_wifi_disconnected(uint64_t now_ms)
+static void network_task(void *arg)
 {
-    EventBits_t bits = xEventGroupGetBits(s_network_events);
-    if ((bits & WIFI_GOT_IP_BIT) != 0) {
+    (void)arg;
+
+    esp_err_t err = start_network();
+    if (err != ESP_OK) {
+        set_link_state(true, IOTKIT_LINK_ERROR, "WIFI INIT FAILED");
+        ESP_LOGE(TAG, "WiFi initialization failed: %s",
+                 esp_err_to_name(err));
         return;
     }
-    if (s_mqtt != NULL) {
-        stop_mqtt();
-        transport_set_event("WIFI LOST MQTT STOPPED");
-    }
-    if (s_network_started &&
-        (bits & WIFI_DISCONNECTED_BIT) != 0 &&
-        s_next_wifi_connect_ms == 0) {
-        s_next_wifi_connect_ms = now_ms + WIFI_CONNECT_RETRY_MS;
+
+    uint32_t attempt = 0;
+    uint32_t retry_ms = WIFI_RETRY_INITIAL_MS;
+    while (true) {
+        ++attempt;
+        const char *ssid = CONFIG_IOTKIT_WIFI_SSID[0] != '\0'
+                               ? CONFIG_IOTKIT_WIFI_SSID
+                               : "<unset>";
+        char detail[IOTKIT_TRANSPORT_DETAIL_LEN] = "CONNECT FAILED";
+
+        if (CONFIG_IOTKIT_WIFI_SSID[0] == '\0') {
+            set_link_state(true, IOTKIT_LINK_OFFLINE,
+                           "NO SSID CONFIGURED");
+            set_status_message(detail, sizeof(detail), "NO SSID CONFIGURED");
+        } else {
+            xEventGroupClearBits(s_network_events,
+                                 WIFI_GOT_IP_BIT | WIFI_DISCONNECTED_BIT);
+            set_link_state(true, IOTKIT_LINK_CONNECTING, "CONNECTING");
+            ESP_LOGI(TAG, "WiFi connect attempt=%lu ssid=%s",
+                     (unsigned long)attempt, ssid);
+
+            err = esp_wifi_connect();
+            if (err != ESP_OK) {
+                set_status_message(detail, sizeof(detail),
+                                   "CONNECT REQUEST FAILED");
+            } else {
+                EventBits_t bits = xEventGroupWaitBits(
+                    s_network_events,
+                    WIFI_GOT_IP_BIT | WIFI_DISCONNECTED_BIT, pdFALSE,
+                    pdFALSE, pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS));
+                if ((bits & WIFI_GOT_IP_BIT) != 0) {
+                    ESP_LOGI(TAG,
+                             "WiFi connected attempt=%lu ssid=%s; waiting "
+                             "for disconnect",
+                             (unsigned long)attempt, ssid);
+                    attempt = 0;
+                    retry_ms = WIFI_RETRY_INITIAL_MS;
+                    xEventGroupWaitBits(s_network_events,
+                                        WIFI_DISCONNECTED_BIT, pdFALSE,
+                                        pdFALSE, portMAX_DELAY);
+
+                    transport_status_t status;
+                    transport_get_status(&status);
+                    set_status_message(detail, sizeof(detail),
+                                       status.wifi_detail);
+                    xEventGroupClearBits(s_network_events,
+                                         WIFI_DISCONNECTED_BIT);
+                    ESP_LOGW(TAG,
+                             "WiFi link lost ssid=%s result=%s "
+                             "retry_in_ms=%lu",
+                             ssid, detail, (unsigned long)retry_ms);
+                    vTaskDelay(pdMS_TO_TICKS(retry_ms));
+                    continue;
+                }
+                if ((bits & WIFI_DISCONNECTED_BIT) != 0) {
+                    transport_status_t status;
+                    transport_get_status(&status);
+                    set_status_message(detail, sizeof(detail),
+                                       status.wifi_detail);
+                    xEventGroupClearBits(s_network_events,
+                                         WIFI_DISCONNECTED_BIT);
+                } else {
+                    set_status_message(detail, sizeof(detail),
+                                       "CONNECT TIMEOUT");
+                    esp_wifi_disconnect();
+                }
+            }
+        }
+
+        set_link_state(true, IOTKIT_LINK_OFFLINE, detail);
+        ESP_LOGW(TAG,
+                 "WiFi attempt=%lu ssid=%s result=%s retry_in_ms=%lu",
+                 (unsigned long)attempt, ssid, detail,
+                 (unsigned long)retry_ms);
+        vTaskDelay(pdMS_TO_TICKS(retry_ms));
+        if (retry_ms >= WIFI_RETRY_MAX_MS / 2U) {
+            retry_ms = WIFI_RETRY_MAX_MS;
+        } else {
+            retry_ms *= 2U;
+        }
     }
 }
 
@@ -700,8 +809,16 @@ esp_err_t transport_init(void)
     }
 
     memset(&s_status, 0, sizeof(s_status));
-    s_status.wifi = IOTKIT_LINK_NOT_CONFIGURED;
+    s_status.wifi = IOTKIT_LINK_OFFLINE;
     s_status.mqtt = IOTKIT_LINK_NOT_CONFIGURED;
+    set_status_message(s_status.wifi_detail, sizeof(s_status.wifi_detail),
+                       CONFIG_IOTKIT_WIFI_SSID[0] != '\0'
+                           ? "WAITING FOR NETWORK"
+                           : "NO SSID CONFIGURED");
+    set_status_message(s_status.mqtt_detail, sizeof(s_status.mqtt_detail),
+                       CONFIG_IOTKIT_MQTT_BROKER_URI[0] != '\0'
+                           ? "WAITING FOR WIFI"
+                           : "BROKER NOT CONFIGURED");
     transport_set_event("RUNTIME READY");
 
     if (!id_is_valid(CONFIG_IOTKIT_MQTT_DEVICE_ID) ||
@@ -727,29 +844,46 @@ esp_err_t transport_init(void)
 #else
     ESP_LOGW(TAG, "iot-device FFI is disabled in this build");
     s_status.mqtt = IOTKIT_LINK_NOT_CONFIGURED;
+    set_status_message(s_status.mqtt_detail, sizeof(s_status.mqtt_detail),
+                       "FFI DISABLED");
     return ESP_ERR_NOT_SUPPORTED;
 #endif
 
-    if (CONFIG_IOTKIT_WIFI_SSID[0] == '\0') {
-        ESP_LOGW(TAG, "WiFi SSID is not configured");
-        s_transport_initialized = true;
-        return ESP_OK;
-    }
-
-    esp_err_t err = start_network();
-    if (err != ESP_OK) {
-        set_error("WIFI INIT FAILED");
-        return err;
-    }
     if (!s_mqtt_configured) {
         ESP_LOGW(TAG, "MQTT broker URI is not configured");
-        set_link_state(false, IOTKIT_LINK_NOT_CONFIGURED);
+        set_link_state(false, IOTKIT_LINK_NOT_CONFIGURED,
+                       "BROKER NOT CONFIGURED");
+    }
+    if (CONFIG_IOTKIT_WIFI_SSID[0] == '\0') {
+        ESP_LOGW(TAG,
+                 "WiFi SSID is not configured; network worker will report "
+                 "NO SSID CONFIGURED without connecting");
     }
 
     s_transport_initialized = true;
     ESP_LOGI(TAG, "device_id=%s app_id=%s principal=%s up=%s down=%s",
              CONFIG_IOTKIT_MQTT_DEVICE_ID, CONFIG_IOTKIT_MQTT_APP_ID,
              s_principal, s_up_topic, s_down_topic);
+    return ESP_OK;
+}
+
+esp_err_t transport_start_network(void)
+{
+    if (!s_transport_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_network_task != NULL) {
+        return ESP_OK;
+    }
+
+    if (xTaskCreate(network_task, "wifi-mgr", WIFI_TASK_STACK_BYTES, NULL, 4,
+                    &s_network_task) != pdPASS) {
+        s_network_task = NULL;
+        set_link_state(true, IOTKIT_LINK_ERROR, "WIFI TASK START FAILED");
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_LOGI(TAG, "network worker started after status page render");
     return ESP_OK;
 }
 
@@ -773,7 +907,7 @@ const char *transport_link_text(iotkit_link_state_t state)
     case IOTKIT_LINK_NOT_CONFIGURED:
         return "NOT CONFIGURED";
     case IOTKIT_LINK_OFFLINE:
-        return "OFFLINE";
+        return "NOT CONNECTED";
     case IOTKIT_LINK_CONNECTING:
         return "CONNECTING";
     case IOTKIT_LINK_ONLINE:
@@ -833,32 +967,12 @@ void transport_tick(void)
         return;
     }
 
-    const uint64_t now_ms = (uint64_t)esp_timer_get_time() / 1000ULL;
     EventBits_t bits =
         s_network_events != NULL ? xEventGroupGetBits(s_network_events) : 0;
 
-    if ((bits & WIFI_STARTED_BIT) != 0) {
-        xEventGroupClearBits(s_network_events, WIFI_STARTED_BIT);
-        set_link_state(true, IOTKIT_LINK_CONNECTING);
-        esp_err_t err = esp_wifi_connect();
-        if (err != ESP_OK) {
-            set_error("WIFI CONNECT REQUEST FAILED");
-        }
-    }
-
-    if ((bits & WIFI_DISCONNECTED_BIT) != 0) {
-        note_wifi_disconnected(now_ms);
-        if (s_next_wifi_connect_ms != 0 &&
-            now_ms >= s_next_wifi_connect_ms) {
-            xEventGroupClearBits(s_network_events, WIFI_DISCONNECTED_BIT);
-            set_link_state(true, IOTKIT_LINK_CONNECTING);
-            esp_err_t err = esp_wifi_connect();
-            s_next_wifi_connect_ms = 0;
-            if (err != ESP_OK) {
-                set_error("WIFI RECONNECT FAILED");
-                s_next_wifi_connect_ms = now_ms + WIFI_CONNECT_RETRY_MS;
-            }
-        }
+    if ((bits & WIFI_GOT_IP_BIT) == 0 && s_mqtt != NULL) {
+        stop_mqtt();
+        transport_set_event("WIFI LOST MQTT STOPPED");
     }
 
     if ((bits & WIFI_GOT_IP_BIT) != 0 && s_mqtt_configured &&

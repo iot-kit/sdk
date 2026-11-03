@@ -47,16 +47,16 @@ void app_main(void)
         wait_after_fatal_error();
     }
 
-    err = transport_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "transport initialization failed: %s",
-                 esp_err_to_name(err));
-        transport_set_event("TRANSPORT INIT FAILED");
-    }
     const bool touch_ready = touch_init() == ESP_OK;
     if (!touch_ready) {
         ESP_LOGE(TAG, "touch initialization failed");
         transport_set_event("TOUCH INIT FAILED");
+    }
+
+    const bool transport_ready = transport_init() == ESP_OK;
+    if (!transport_ready) {
+        ESP_LOGE(TAG, "transport initialization failed");
+        transport_set_event("TRANSPORT INIT FAILED");
     }
 
     err = ui_init(&board_info);
@@ -76,6 +76,14 @@ void app_main(void)
     }
     display_backlight(true);
     ESP_LOGI(TAG, "status page visible; touch diagnostics are active");
+
+    if (transport_ready) {
+        err = transport_start_network();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "network worker start failed: %s",
+                     esp_err_to_name(err));
+        }
+    }
 
     uint64_t next_display_us =
         (uint64_t)esp_timer_get_time() + STATUS_REFRESH_MS * 1000ULL;

@@ -167,13 +167,16 @@ static uint16_t link_color(iotkit_link_state_t state)
 }
 
 static void draw_link_band(int y, const char *label,
-                           iotkit_link_state_t state, uint16_t band_color)
+                           iotkit_link_state_t state, const char *detail,
+                           uint16_t band_color)
 {
     const uint16_t accent = link_color(state);
     fill_rect(0, y, IOTKIT_LCD_WIDTH, 44, band_color);
     fill_rect(0, y, 5, 44, accent);
-    draw_text(16, y + 7, label, 1, COLOR_MUTED);
-    draw_text(16, y + 19, transport_link_text(state), 2, accent);
+    draw_text(16, y + 5, label, 1, COLOR_MUTED);
+    draw_text(16, y + 16, transport_link_text(state), 2, accent);
+    draw_text(16, y + 33, detail != NULL && detail[0] != '\0' ? detail : "-",
+              1, COLOR_MUTED);
 }
 
 esp_err_t ui_init(const board_info_t *board_info)
@@ -197,8 +200,10 @@ void ui_render(const transport_status_t *transport, const touch_state_t *touch)
     draw_text(12, 34, "HARDWARE BRING-UP", 1, COLOR_MUTED);
     fill_rect(12, 52, IOTKIT_LCD_WIDTH - 24, 1, COLOR_DIVIDER);
 
-    draw_link_band(63, "WIFI", transport->wifi, COLOR_BAND);
-    draw_link_band(112, "MQTT", transport->mqtt, COLOR_BAND_ALT);
+    draw_link_band(63, "WIFI", transport->wifi, transport->wifi_detail,
+                   COLOR_BAND);
+    draw_link_band(112, "MQTT", transport->mqtt, transport->mqtt_detail,
+                   COLOR_BAND_ALT);
 
     draw_text(12, 164, "DEVICE", 1, COLOR_MUTED);
     draw_text(12, 176, s_board_info->device_id, 2, COLOR_TEXT);
