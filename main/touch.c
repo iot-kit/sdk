@@ -6,6 +6,7 @@
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "display.h"
 #include "sdkconfig.h"
 
@@ -15,6 +16,9 @@
 #define XPT2046_CMD_Z2 0xc0
 #define XPT2046_MIN_PRESSURE 20
 #define XPT2046_SAMPLE_COUNT 5
+#define XPT2046_DIAG_SAMPLE_MS 100
+#define XPT2046_DIAG_LOG_MS 200
+#define XPT2046_DIAG_CLOCK_HZ 500000
 
 #ifdef CONFIG_IOTKIT_TOUCH_SWAP_XY
 #define IOTKIT_TOUCH_SWAP_XY_ENABLED true
@@ -43,24 +47,40 @@ static uint16_t s_last_raw_x;
 static uint16_t s_last_raw_y;
 static uint16_t s_last_z1;
 static uint16_t s_last_z2;
+static uint8_t s_last_x_rx[3];
+static uint8_t s_last_y_rx[3];
+static uint8_t s_last_z1_rx[3];
+static uint8_t s_last_z2_rx[3];
+static uint64_t s_last_sample_us;
+static uint64_t s_last_log_us;
 
-static uint16_t xpt2046_read_channel(uint8_t command)
+static esp_err_t xpt2046_read_on(spi_device_handle_t device, uint8_t command,
+                                 uint16_t *value, uint8_t rx_buf[3])
 {
     uint8_t tx_buf[3] = {command, 0, 0};
-    uint8_t rx_buf[3] = {0};
+    uint8_t local_rx_buf[3] = {0};
     spi_transaction_t transaction = {
         .length = 24,
         .tx_buffer = tx_buf,
-        .rx_buffer = rx_buf,
+        .rx_buffer = local_rx_buf,
     };
 
-    esp_err_t err = spi_device_transmit(s_touch_spi, &transaction);
+    esp_err_t err = spi_device_transmit(device, &transaction);
     if (err != ESP_OK) {
-        return 0;
+        return err;
     }
 
-    uint16_t raw = (uint16_t)(((uint16_t)rx_buf[1] << 8) | rx_buf[2]);
-    return (uint16_t)((raw >> 3) & 0x0fff);
+    memcpy(rx_buf, local_rx_buf, sizeof(local_rx_buf));
+    const uint16_t raw =
+        (uint16_t)(((uint16_t)local_rx_buf[1] << 8) | local_rx_buf[2]);
+    *value = (uint16_t)((raw >> 3) & 0x0fff);
+    return ESP_OK;
+}
+
+static esp_err_t xpt2046_read_channel(uint8_t command, uint16_t *value,
+                                      uint8_t rx_buf[3])
+{
+    return xpt2046_read_on(s_touch_spi, command, value, rx_buf);
 }
 
 static bool raw_in_range(uint16_t value)
@@ -92,34 +112,87 @@ static int16_t scale_coordinate(int16_t normalized, int extent, bool invert)
     return (int16_t)(value * (extent - 1) / 1000);
 }
 
+static void log_rx_frame(uint32_t clock_hz, const char *channel,
+                         uint8_t command, uint16_t value,
+                         const uint8_t rx_buf[3])
+{
+    ESP_LOGI(TAG,
+             "sanity spi=%u mode=0 %s cmd=0x%02x rx=%02x %02x %02x value=%u",
+             (unsigned)clock_hz, channel, command, rx_buf[0], rx_buf[1],
+             rx_buf[2], value);
+}
+
+static void log_spi_sanity(spi_device_handle_t device, uint32_t clock_hz)
+{
+    static const struct {
+        const char *name;
+        uint8_t command;
+    } channels[] = {
+        {"x", XPT2046_CMD_X},
+        {"y", XPT2046_CMD_Y},
+        {"z1", XPT2046_CMD_Z1},
+        {"z2", XPT2046_CMD_Z2},
+    };
+
+    for (size_t i = 0; i < sizeof(channels) / sizeof(channels[0]); ++i) {
+        uint16_t value = 0;
+        uint8_t rx_buf[3] = {0};
+        const esp_err_t err = xpt2046_read_on(
+            device, channels[i].command, &value, rx_buf);
+        if (err == ESP_OK) {
+            log_rx_frame(clock_hz, channels[i].name, channels[i].command,
+                         value, rx_buf);
+        } else {
+            ESP_LOGE(TAG, "sanity spi=%u %s cmd=0x%02x failed: %s",
+                     (unsigned)clock_hz, channels[i].name, channels[i].command,
+                     esp_err_to_name(err));
+        }
+    }
+}
+
 static bool read_position(touch_state_t *state)
 {
-    const uint16_t z1 = xpt2046_read_channel(XPT2046_CMD_Z1);
-    const uint16_t z2 = xpt2046_read_channel(XPT2046_CMD_Z2);
+    uint16_t z1 = 0;
+    uint16_t z2 = 0;
+    esp_err_t err =
+        xpt2046_read_channel(XPT2046_CMD_Z1, &z1, state->z1_rx);
+    if (err == ESP_OK) {
+        err = xpt2046_read_channel(XPT2046_CMD_Z2, &z2, state->z2_rx);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SPI read failed: %s", esp_err_to_name(err));
+        return false;
+    }
+
     uint32_t sum_x = 0;
     uint32_t sum_y = 0;
-    uint16_t valid_samples = 0;
 
     for (int i = 0; i < XPT2046_SAMPLE_COUNT; ++i) {
-        const uint16_t raw_x = xpt2046_read_channel(XPT2046_CMD_X);
-        const uint16_t raw_y = xpt2046_read_channel(XPT2046_CMD_Y);
-        if (raw_in_range(raw_x) && raw_in_range(raw_y)) {
-            sum_x += raw_x;
-            sum_y += raw_y;
-            ++valid_samples;
+        uint16_t raw_x = 0;
+        uint16_t raw_y = 0;
+        err = xpt2046_read_channel(XPT2046_CMD_X, &raw_x, state->x_rx);
+        if (err == ESP_OK) {
+            err = xpt2046_read_channel(XPT2046_CMD_Y, &raw_y, state->y_rx);
         }
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "SPI sample failed: %s", esp_err_to_name(err));
+            return false;
+        }
+        sum_x += raw_x;
+        sum_y += raw_y;
     }
 
     state->z1 = z1;
     state->z2 = z2;
-    if (z1 < XPT2046_MIN_PRESSURE || valid_samples == 0) {
+    state->raw_x = (uint16_t)(sum_x / XPT2046_SAMPLE_COUNT);
+    state->raw_y = (uint16_t)(sum_y / XPT2046_SAMPLE_COUNT);
+    if (z1 < XPT2046_MIN_PRESSURE || !raw_in_range(state->raw_x) ||
+        !raw_in_range(state->raw_y)) {
         return false;
     }
 
-    const uint16_t raw_x = (uint16_t)(sum_x / valid_samples);
-    const uint16_t raw_y = (uint16_t)(sum_y / valid_samples);
-    int16_t normalized_x = normalized_coordinate(raw_x);
-    int16_t normalized_y = normalized_coordinate(raw_y);
+    int16_t normalized_x = normalized_coordinate(state->raw_x);
+    int16_t normalized_y = normalized_coordinate(state->raw_y);
 
     if (IOTKIT_TOUCH_SWAP_XY_ENABLED) {
         const int16_t swapped = normalized_x;
@@ -127,13 +200,23 @@ static bool read_position(touch_state_t *state)
         normalized_y = swapped;
     }
 
-    state->raw_x = raw_x;
-    state->raw_y = raw_y;
     state->x = scale_coordinate(normalized_x, IOTKIT_LCD_WIDTH,
                                 IOTKIT_TOUCH_INVERT_X_ENABLED);
     state->y = scale_coordinate(normalized_y, IOTKIT_LCD_HEIGHT,
                                 IOTKIT_TOUCH_INVERT_Y_ENABLED);
     return true;
+}
+
+static esp_err_t add_touch_device(uint32_t clock_hz,
+                                  spi_device_handle_t *device)
+{
+    const spi_device_interface_config_t device_config = {
+        .clock_speed_hz = (int)clock_hz,
+        .mode = 0,
+        .spics_io_num = CONFIG_IOTKIT_TOUCH_CS,
+        .queue_size = 3,
+    };
+    return spi_bus_add_device(SPI2_HOST, &device_config, device);
 }
 
 esp_err_t touch_init(void)
@@ -150,13 +233,7 @@ esp_err_t touch_init(void)
         return err;
     }
 
-    const spi_device_interface_config_t device_config = {
-        .clock_speed_hz = CONFIG_IOTKIT_TOUCH_SPI_CLOCK_HZ,
-        .mode = 0,
-        .spics_io_num = CONFIG_IOTKIT_TOUCH_CS,
-        .queue_size = 3,
-    };
-    err = spi_bus_add_device(SPI2_HOST, &device_config, &s_touch_spi);
+    err = add_touch_device(CONFIG_IOTKIT_TOUCH_SPI_CLOCK_HZ, &s_touch_spi);
     if (err != ESP_OK) {
         return err;
     }
@@ -165,6 +242,35 @@ esp_err_t touch_init(void)
              CONFIG_IOTKIT_TOUCH_CS, CONFIG_IOTKIT_TOUCH_IRQ,
              CONFIG_IOTKIT_TOUCH_SPI_CLOCK_HZ,
              CONFIG_IOTKIT_TOUCH_RAW_MIN, CONFIG_IOTKIT_TOUCH_RAW_MAX);
+
+    log_spi_sanity(s_touch_spi, CONFIG_IOTKIT_TOUCH_SPI_CLOCK_HZ);
+    if (CONFIG_IOTKIT_TOUCH_SPI_CLOCK_HZ != XPT2046_DIAG_CLOCK_HZ) {
+        spi_device_handle_t alternate = NULL;
+        err = spi_bus_remove_device(s_touch_spi);
+        s_touch_spi = NULL;
+        if (err == ESP_OK) {
+            err = add_touch_device(XPT2046_DIAG_CLOCK_HZ, &alternate);
+        }
+        if (err == ESP_OK) {
+            log_spi_sanity(alternate, XPT2046_DIAG_CLOCK_HZ);
+            err = spi_bus_remove_device(alternate);
+        }
+
+        spi_device_handle_t restored = NULL;
+        const esp_err_t restore_err =
+            add_touch_device(CONFIG_IOTKIT_TOUCH_SPI_CLOCK_HZ, &restored);
+        s_touch_spi = restored;
+        if (err == ESP_OK) {
+            err = restore_err;
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "sanity clock switch failed: %s",
+                     esp_err_to_name(err));
+            return err;
+        }
+    }
+
+    ESP_LOGI(TAG, "PLEASE TOUCH THE SCREEN NOW");
     return ESP_OK;
 }
 
@@ -177,7 +283,9 @@ esp_err_t touch_poll(touch_state_t *state)
         return ESP_ERR_INVALID_STATE;
     }
 
+    const uint64_t now_us = (uint64_t)esp_timer_get_time();
     touch_state_t current = {
+        .pressed = s_last_pressed,
         .x = s_last_x,
         .y = s_last_y,
         .raw_x = s_last_raw_x,
@@ -186,30 +294,60 @@ esp_err_t touch_poll(touch_state_t *state)
         .z2 = s_last_z2,
         .irq_level = gpio_get_level(CONFIG_IOTKIT_TOUCH_IRQ),
     };
+    memcpy(current.x_rx, s_last_x_rx, sizeof(current.x_rx));
+    memcpy(current.y_rx, s_last_y_rx, sizeof(current.y_rx));
+    memcpy(current.z1_rx, s_last_z1_rx, sizeof(current.z1_rx));
+    memcpy(current.z2_rx, s_last_z2_rx, sizeof(current.z2_rx));
 
-    if (current.irq_level == 0) {
+    if (s_last_sample_us == 0 ||
+        now_us - s_last_sample_us >=
+            (uint64_t)XPT2046_DIAG_SAMPLE_MS * 1000ULL) {
         current.pressed = read_position(&current);
-    }
+        s_last_sample_us = now_us;
 
-    if (current.pressed) {
-        s_last_x = current.x;
-        s_last_y = current.y;
+        if (current.pressed) {
+            s_last_x = current.x;
+            s_last_y = current.y;
+        }
         s_last_raw_x = current.raw_x;
         s_last_raw_y = current.raw_y;
         s_last_z1 = current.z1;
         s_last_z2 = current.z2;
-    }
+        memcpy(s_last_x_rx, current.x_rx, sizeof(s_last_x_rx));
+        memcpy(s_last_y_rx, current.y_rx, sizeof(s_last_y_rx));
+        memcpy(s_last_z1_rx, current.z1_rx, sizeof(s_last_z1_rx));
+        memcpy(s_last_z2_rx, current.z2_rx, sizeof(s_last_z2_rx));
 
-    current.just_pressed = current.pressed && !s_last_pressed;
-    current.just_released = !current.pressed && s_last_pressed;
+        current.just_pressed = current.pressed && !s_last_pressed;
+        current.just_released = !current.pressed && s_last_pressed;
+        s_last_pressed = current.pressed;
+
+        if (s_last_log_us == 0 ||
+            now_us - s_last_log_us >=
+                (uint64_t)XPT2046_DIAG_LOG_MS * 1000ULL) {
+            ESP_LOGI(
+                TAG,
+                "irq=%d raw_x=%u raw_y=%u z1=%u z2=%u pressed=%d "
+                "spi_x=%02x %02x %02x spi_y=%02x %02x %02x "
+                "spi_z1=%02x %02x %02x spi_z2=%02x %02x %02x",
+                current.irq_level, current.raw_x, current.raw_y, current.z1,
+                current.z2, current.pressed, current.x_rx[0],
+                current.x_rx[1], current.x_rx[2], current.y_rx[0],
+                current.y_rx[1], current.y_rx[2], current.z1_rx[0],
+                current.z1_rx[1], current.z1_rx[2], current.z2_rx[0],
+                current.z2_rx[1], current.z2_rx[2]);
+            s_last_log_us = now_us;
+        }
+    }
 
     if (current.just_pressed) {
         ESP_LOGI(TAG,
-                 "press raw_x=%u raw_y=%u z1=%u z2=%u mapped=%d,%d",
+                 "TOUCH PRESS raw_x=%u raw_y=%u z1=%u z2=%u mapped=%d,%d",
                  current.raw_x, current.raw_y, current.z1, current.z2,
                  current.x, current.y);
     } else if (current.just_released) {
-        ESP_LOGI(TAG, "release last_raw_x=%u last_raw_y=%u last=%d,%d",
+        ESP_LOGI(TAG,
+                 "TOUCH RELEASE last_raw_x=%u last_raw_y=%u last=%d,%d",
                  s_last_raw_x, s_last_raw_y, s_last_x, s_last_y);
         current.x = s_last_x;
         current.y = s_last_y;
@@ -219,7 +357,6 @@ esp_err_t touch_poll(touch_state_t *state)
         current.z2 = s_last_z2;
     }
 
-    s_last_pressed = current.pressed;
     *state = current;
     return ESP_OK;
 }

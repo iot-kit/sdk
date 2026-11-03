@@ -204,32 +204,36 @@ void ui_render(const transport_status_t *transport, const touch_state_t *touch)
     draw_text(12, 164, "DEVICE", 1, COLOR_MUTED);
     draw_text(12, 176, s_board_info->device_id, 2, COLOR_TEXT);
 
-    char touch_count[24];
-    snprintf(touch_count, sizeof(touch_count), "TOUCH %lu",
+    char touch_header[32];
+    snprintf(touch_header, sizeof(touch_header), "TOUCH DIAG #%lu",
              (unsigned long)transport->touch_count);
-    draw_text(12, 202, touch_count, 1, COLOR_MUTED);
+    draw_text(12, 196, touch_header, 1, COLOR_CYAN);
 
-    const bool pressed = touch->pressed;
-    draw_text(12, 216, pressed ? "DOWN" : "UP", 2,
-              pressed ? COLOR_GREEN : COLOR_MUTED);
-    fill_rect(IOTKIT_LCD_WIDTH - 23, 214, 11, 11,
-              pressed ? COLOR_GREEN : COLOR_DIVIDER);
+    char irq_text[32];
+    snprintf(irq_text, sizeof(irq_text), "IRQ %d PRESSED %d",
+             touch->irq_level, touch->pressed ? 1 : 0);
+    draw_text(12, 210, irq_text, 1,
+              touch->pressed ? COLOR_GREEN : COLOR_AMBER);
 
     char raw_text[40];
-    snprintf(raw_text, sizeof(raw_text), "RAW %u,%u Z %u/%u",
-             touch->raw_x, touch->raw_y, touch->z1, touch->z2);
-    draw_text(72, 221, raw_text, 1, COLOR_MUTED);
+    snprintf(raw_text, sizeof(raw_text), "RAW X %u Y %u", touch->raw_x,
+             touch->raw_y);
+    draw_text(12, 224, raw_text, 1, COLOR_TEXT);
 
-    fill_rect(12, 242, IOTKIT_LCD_WIDTH - 24, 1, COLOR_DIVIDER);
-    draw_text(12, 252, "LATEST EVENT", 1, COLOR_MUTED);
-    draw_text(12, 266, transport->last_event[0] != '\0'
+    char z_text[40];
+    snprintf(z_text, sizeof(z_text), "Z1 %u Z2 %u", touch->z1, touch->z2);
+    draw_text(12, 238, z_text, 1, COLOR_TEXT);
+
+    fill_rect(12, 254, IOTKIT_LCD_WIDTH - 24, 1, COLOR_DIVIDER);
+    draw_text(12, 262, "LATEST EVENT", 1, COLOR_MUTED);
+    draw_text(12, 276, transport->last_event[0] != '\0'
                             ? transport->last_event
                             : "NONE",
               1, COLOR_TEXT);
 
     fill_rect(0, IOTKIT_LCD_HEIGHT - 28, IOTKIT_LCD_WIDTH, 28,
               COLOR_BAND_ALT);
-    const char *footer = "M0 / LOCAL STATUS";
+    const char *footer = "M0 / TOUCH DIAG";
     const int footer_width = text_width(footer, 1);
     draw_text((IOTKIT_LCD_WIDTH - footer_width) / 2,
               IOTKIT_LCD_HEIGHT - 18, footer, 1, COLOR_MUTED);

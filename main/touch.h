@@ -16,6 +16,10 @@ typedef struct {
     uint16_t z1;
     uint16_t z2;
     int irq_level;
+    uint8_t x_rx[3];
+    uint8_t y_rx[3];
+    uint8_t z1_rx[3];
+    uint8_t z2_rx[3];
 } touch_state_t;
 
 esp_err_t touch_init(void);
