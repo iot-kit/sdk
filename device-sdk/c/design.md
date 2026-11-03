@@ -6,7 +6,7 @@ This directory is the D18 device delivery path. It is the seed of the single
 C99 implementation shared by ESP32 and the PC virtual device. The first
 milestone is intentionally narrow: Frame codec plus the public ABI shell. It
 passes consistency vector groups 1 (`frame-roundtrip`) and 2
-(`invalid-frames`) from `../../protocol/vectors/v0.1.0`.
+(`invalid-frames`) from `../../../protocol/vectors/v0.1.0`.
 
 ## Layers
 
@@ -48,9 +48,9 @@ invalid-frame cases.
 ## Build
 
 ```sh
-cmake -S sdk/c -B sdk/c/build -DCMAKE_BUILD_TYPE=Debug
-cmake --build sdk/c/build
-ctest --test-dir sdk/c/build --output-on-failure
+cmake -S sdk/device-sdk/c -B sdk/device-sdk/c/build -DCMAKE_BUILD_TYPE=Debug
+cmake --build sdk/device-sdk/c/build
+ctest --test-dir sdk/device-sdk/c/build --output-on-failure
 ```
 
 The next C milestone implements vector groups 3-4: request/response pairing

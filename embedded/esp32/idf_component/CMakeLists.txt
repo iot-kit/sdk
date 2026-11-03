@@ -1,6 +1,6 @@
 set(sdk_root "${CMAKE_CURRENT_LIST_DIR}/../../..")
 set(ffi_archive "${sdk_root}/dist/esp32/libiot_device_ffi.a")
-set(ffi_include_dir "${sdk_root}/crates/device-ffi/include")
+set(ffi_include_dir "${sdk_root}/device-ffi/include")
 
 idf_component_register(INCLUDE_DIRS "${ffi_include_dir}")
 

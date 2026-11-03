@@ -1,10 +1,16 @@
 # iot-kit Rust SDK
 
-`iot-kit/sdk` 是一个 Rust workspace，包含：
+`iot-kit/sdk` 按角色排布，根目录是 Rust workspace：
 
-- `iot-common`：Transport、Session、重连、Frame 传输与 IPC。
-- `iot-device`：设备侧 Router 后置编排、VirtualIo 与虚拟设备 examples。
-- `iot-app`：应用侧多设备 handle、dispatch 与 IPC 门面。
+| 目录 | 内容 |
+|---|---|
+| `common-sdk/` | Rust，crate `iot-common`：Transport、Session、重连、Frame 传输与 IPC。 |
+| `device-sdk/rust/` | Rust，crate `iot-device`：设备侧 Router 后置编排、VirtualIo、虚拟设备 examples 与 `iot-panel`。 |
+| `device-sdk/c/` | C99 设备交付实现（CMake + 一致性向量）。 |
+| `app-sdk/` | Rust，crate `iot-app`：应用侧多设备 handle、dispatch 与 IPC 门面。 |
+| `device-ffi/` | Rust，crate `iot-device-ffi`：C ABI staticlib，过渡用。 |
+| `cloud-sdk/` | Go module `github.com/iot-kit/sdk/cloud-sdk`：云侧核心库。 |
+| `embedded/esp32/` | ESP32 静态库构建脚本与 idf_component。 |
 
 ## 快速验证
 

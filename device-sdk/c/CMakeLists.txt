@@ -14,7 +14,7 @@ target_link_libraries(iot-vector-runner PRIVATE iot-device-c)
 target_compile_options(iot-vector-runner PRIVATE -Wall -Wextra -Werror)
 
 enable_testing()
-set(VECTOR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../protocol/vectors/v0.1.0")
+set(VECTOR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../protocol/vectors/v0.1.0")
 add_test(NAME vectors-frame-roundtrip
          COMMAND iot-vector-runner "${VECTOR_ROOT}" roundtrip)
 add_test(NAME vectors-invalid-frames
