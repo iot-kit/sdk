@@ -102,7 +102,7 @@ func New(service core.Service, auth identity.OwnerAuthenticator) http.Handler {
 
 func newServer(service core.Service) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
-		Name:    "iot-cloud",
+		Name:    "iot",
 		Version: "0.1.0",
 	}, nil)
 

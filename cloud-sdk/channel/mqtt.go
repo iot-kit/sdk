@@ -161,6 +161,7 @@ func randomClientID() (string, error) {
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("generate broker client id: %w", err)
 	}
+	// 兼容常量：clientID 前缀 "iot-cloud-" 保持不动，改动等同协议变更。
 	return "iot-cloud-" + hex.EncodeToString(b[:]), nil
 }
 
