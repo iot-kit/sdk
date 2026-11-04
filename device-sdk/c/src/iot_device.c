@@ -2,12 +2,9 @@
 #include "iot_frame.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 typedef struct { const uint8_t *s; size_t n, i; } cursor;
-struct iot_device { size_t arena_used; };
-static iot_device singleton;
-static uint8_t singleton_arena[IOT_DEVICE_ARENA_BYTES];
-static bool singleton_live;
 static void skip(cursor *p) {
     while (p->i < p->n && (p->s[p->i] == ' ' || p->s[p->i] == '\n' ||
                            p->s[p->i] == '\r' || p->s[p->i] == '\t')) p->i++;
@@ -60,6 +57,7 @@ static bool string(cursor *p, char *out, size_t cap) {
             }
         }
         if (out != NULL) {
+            if (ch == 0) return false;
             if (n + 1 >= cap) return false;
             out[n++] = (char)ch;
         }
@@ -159,17 +157,26 @@ static bool addr(cursor *p, char *role, char *id) {
 }
 static void method(iot_frame *frame) {
     cursor p = {frame->payload, frame->payload_len, 0};
+    char value[sizeof(frame->method)];
+    bool found = false;
     if (!take(&p, '{')) return;
     for (;;) {
-        char key[8];
-        if (take(&p, '}')) return;
+        char key[16];
+        if (take(&p, '}')) break;
         if (!string(&p, key, sizeof(key)) || !take(&p, ':')) return;
         if (strcmp(key, "method") == 0) {
-            frame->has_method =
-                string(&p, frame->method, sizeof(frame->method));
+            if (found || !string(&p, value, sizeof(value))) return;
+            found = true;
+        } else if (!scan(&p, 1)) {
             return;
         }
-        if (!scan(&p, 1) || take(&p, '}') || !take(&p, ',')) return;
+        if (take(&p, '}')) break;
+        if (!take(&p, ',')) return;
+    }
+    skip(&p);
+    if (found && p.i == p.n) {
+        memcpy(frame->method, value, strlen(value) + 1U);
+        frame->has_method = true;
     }
 }
 
@@ -314,6 +321,7 @@ bool iot_frame_known_method(const iot_frame *frame) {
         "device.job.download_progress", "device.job.started",
         "device.job.progress", "device.job.paused", "device.job.resumed",
         "device.job.finished", "device.job.failed",
+        "device.job.state", "device.jog.position",
         "device.device.machine_state", "device.device.temperature",
         "device.device.fan_status", "device.device.light_status",
         "device.device.network", "device.device.alarm"
@@ -325,91 +333,101 @@ bool iot_frame_known_method(const iot_frame *frame) {
     return false;
 }
 
-static void set_error(iot_device_error *error, iot_device_status code,
-                      const char *text) {
-    if (error != NULL) {
-        error->code = code;
-        error->message.data = (uint8_t *)text;
-        error->message.len = strlen(text);
+static bool direct_value(const uint8_t *json, size_t len, const char *key,
+                         const uint8_t **value, size_t *value_len) {
+    cursor p = {json, len, 0};
+    bool found = false;
+    if (!take(&p, '{')) return false;
+    for (;;) {
+        char candidate[64];
+        cursor parsed;
+        size_t start;
+        if (take(&p, '}')) break;
+        if (!string(&p, candidate, sizeof(candidate)) || !take(&p, ':'))
+            return false;
+        parsed = p;
+        skip(&parsed);
+        start = parsed.i;
+        if (!scan(&parsed, 1)) return false;
+        if (strcmp(candidate, key) == 0) {
+            if (found) return false;
+            *value = json + start;
+            *value_len = parsed.i - start;
+            found = true;
+        }
+        p = parsed;
+        if (take(&p, '}')) break;
+        if (!take(&p, ',')) return false;
     }
+    skip(&p);
+    return found && p.i == p.n;
 }
-static bool live(const iot_device *device) {
-    return device == &singleton && singleton_live;
+
+static bool value_string(const uint8_t *value, size_t len, char *out,
+                         size_t capacity) {
+    cursor p = {value, len, 0};
+    return string(&p, out, capacity) && (skip(&p), p.i == p.n);
 }
-iot_device *iot_device_new(const char *config_json, iot_device_error *error) {
-    size_t len = 0;
-    set_error(error, IOT_DEVICE_STATUS_OK, "");
-    if (config_json == NULL || config_json[0] == '\0') {
-        set_error(error, IOT_DEVICE_STATUS_INVALID_ARGUMENT,
-                  "config_json must not be NULL or empty");
-        return NULL;
-    }
-    if (singleton_live) {
-        set_error(error, IOT_DEVICE_STATUS_SDK_ERROR,
-                  "only one iot_device instance is supported");
-        return NULL;
-    }
-    while (len < sizeof(singleton_arena) && config_json[len] != '\0') len++;
-    if (len == sizeof(singleton_arena)) {
-        set_error(error, IOT_DEVICE_STATUS_INVALID_CONFIG,
-                  "config exceeds IOT_DEVICE_ARENA_BYTES");
-        return NULL;
-    }
-    memcpy(singleton_arena, config_json, len + 1);
-    memset(&singleton, 0, sizeof(singleton));
-    singleton.arena_used = len + 1;
-    singleton_live = true;
-    return &singleton;
-}
-void iot_device_free(iot_device *device) {
-    if (device == &singleton) {
-        singleton_live = false;
-        singleton.arena_used = 0;
-    }
-}
-bool iot_device_feed_rx(iot_device *device, const uint8_t *frame_json,
-                        size_t frame_len, iot_device_error *error) {
-    iot_frame frame;
-    set_error(error, IOT_DEVICE_STATUS_OK, "");
-    if (!live(device) || frame_json == NULL) {
-        set_error(error, IOT_DEVICE_STATUS_INVALID_ARGUMENT,
-                  "device and frame_json are required");
+
+static bool value_number(const uint8_t *value, size_t len, double *out) {
+    char buffer[96];
+    char *end;
+    cursor p = {value, len, 0};
+    size_t start;
+    size_t number_len;
+    skip(&p);
+    start = p.i;
+    if (!number(&p)) return false;
+    number_len = p.i - start;
+    skip(&p);
+    if (p.i != p.n || number_len == 0 || number_len >= sizeof(buffer))
         return false;
-    }
-    if (iot_frame_decode(frame_json, frame_len, &frame) !=
-        IOT_DEVICE_STATUS_OK) {
-        set_error(error, IOT_DEVICE_STATUS_INVALID_FRAME,
-                  "inbound frame is invalid");
-        return false;
-    }
-    set_error(error, IOT_DEVICE_STATUS_SDK_ERROR,
-              "session queue is deferred to the next C milestone");
-    return false;
+    memcpy(buffer, value + start, number_len);
+    buffer[number_len] = '\0';
+    *out = strtod(buffer, &end);
+    return end == buffer + number_len;
 }
-bool iot_device_poll_tx(iot_device *device, iot_device_bytes *out_frame,
-                        iot_device_error *error) {
-    set_error(error, IOT_DEVICE_STATUS_OK, "");
-    if (out_frame != NULL) { out_frame->data = NULL; out_frame->len = 0; }
-    if (!live(device) || out_frame == NULL) {
-        set_error(error, IOT_DEVICE_STATUS_INVALID_ARGUMENT,
-                  "device and out_frame are required");
-        return false;
-    }
-    return false;
+
+bool iot_json_root_string(const uint8_t *json, size_t len, const char *key,
+                          char *out, size_t capacity) {
+    const uint8_t *value;
+    size_t value_len;
+    return json != NULL && key != NULL && out != NULL &&
+           direct_value(json, len, key, &value, &value_len) &&
+           value_string(value, value_len, out, capacity);
 }
-bool iot_device_tick(iot_device *device, uint64_t now_ms,
-                     iot_device_error *error) {
-    (void)now_ms;
-    set_error(error, IOT_DEVICE_STATUS_OK, "");
-    if (!live(device)) {
-        set_error(error, IOT_DEVICE_STATUS_INVALID_ARGUMENT,
-                  "device is required");
-        return false;
-    }
-    set_error(error, IOT_DEVICE_STATUS_SDK_ERROR,
-              "session processing is deferred to the next C milestone");
-    return false;
+
+bool iot_json_root_number(const uint8_t *json, size_t len, const char *key,
+                          double *out) {
+    const uint8_t *value;
+    size_t value_len;
+    return json != NULL && key != NULL && out != NULL &&
+           direct_value(json, len, key, &value, &value_len) &&
+           value_number(value, value_len, out);
 }
-void iot_device_free_string(iot_device_bytes value) {
-    (void)value;
+
+bool iot_json_nested_string(const uint8_t *json, size_t len,
+                            const char *object_key, const char *key,
+                            char *out, size_t capacity) {
+    const uint8_t *object;
+    const uint8_t *value;
+    size_t object_len;
+    size_t value_len;
+    return json != NULL && object_key != NULL && key != NULL && out != NULL &&
+           direct_value(json, len, object_key, &object, &object_len) &&
+           direct_value(object, object_len, key, &value, &value_len) &&
+           value_string(value, value_len, out, capacity);
+}
+
+bool iot_json_nested_number(const uint8_t *json, size_t len,
+                            const char *object_key, const char *key,
+                            double *out) {
+    const uint8_t *object;
+    const uint8_t *value;
+    size_t object_len;
+    size_t value_len;
+    return json != NULL && object_key != NULL && key != NULL && out != NULL &&
+           direct_value(json, len, object_key, &object, &object_len) &&
+           direct_value(object, object_len, key, &value, &value_len) &&
+           value_number(value, value_len, out);
 }

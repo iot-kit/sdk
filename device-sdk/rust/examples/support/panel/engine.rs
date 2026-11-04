@@ -1,52 +1,83 @@
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
-use iot_app::{AppMessage, AppSdk, DeviceHandle};
-use iot_common::{SdkError, SdkErrorKind};
-use iot_device::{DevicePoll, DeviceRuntime, VirtualIo};
-use iot_proto_core::{RequestId, Response, ResponseResult};
+use iot_common::{MqttTransport, Transport};
+use iot_proto_core::{Addr, Frame, Kind};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::model::{
-    device_snapshot, request_log_summary, response_log_summary, PanelAction, PanelHub,
-};
+use super::c_runtime::{CRuntime, HostAction};
+use super::download::{self, DownloadEvent};
+use super::model::PanelHub;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const LOOP_INTERVAL: Duration = Duration::from_millis(10);
 const COMMAND_QUEUE_CAPACITY: usize = 32;
+const DOWNLOAD_QUEUE_CAPACITY: usize = 64;
+const PANEL_CLIENT_ID: &str = "local-panel";
 
 pub struct EngineCommand {
-    pub action: PanelAction,
+    pub id: String,
+    pub method: String,
+    pub params: Value,
     pub reply: Sender<CommandResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CommandResult {
-    pub action: String,
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub message_type: &'static str,
+    pub id: String,
     pub ok: bool,
-    pub request_id: Option<u64>,
-    pub response: Option<Response>,
-    pub event_count: usize,
-    pub error: Option<String>,
+    pub accepted_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
 }
 
 impl CommandResult {
-    fn engine_failure(action: PanelAction, request_id: Option<RequestId>, error: String) -> Self {
+    pub fn engine_error(id: String, message: impl Into<String>) -> Self {
         Self {
-            action: action.as_str().to_string(),
+            v: 1,
+            message_type: "command_result",
+            id,
             ok: false,
-            request_id,
-            response: None,
-            event_count: 0,
-            error: Some(error),
+            accepted_seq: None,
+            result: None,
+            error: Some(json!({ "kind": "runtime", "message": message.into() })),
         }
     }
 
-    pub fn is_engine_failure(&self) -> bool {
-        self.response.is_none()
+    fn from_payload(id: String, payload: Value, accepted_seq: u64) -> Self {
+        if let Some(result) = payload.get("ok") {
+            Self {
+                v: 1,
+                message_type: "command_result",
+                id,
+                ok: true,
+                accepted_seq: Some(accepted_seq),
+                result: Some(result.clone()),
+                error: None,
+            }
+        } else {
+            Self {
+                v: 1,
+                message_type: "command_result",
+                id,
+                ok: false,
+                accepted_seq: Some(accepted_seq),
+                result: None,
+                error: Some(
+                    payload
+                        .get("err")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "kind": "invalid_response" })),
+                ),
+            }
+        }
     }
 }
 
@@ -55,330 +86,254 @@ pub fn channel() -> (SyncSender<EngineCommand>, Receiver<EngineCommand>) {
 }
 
 pub fn run(
-    mut app: AppSdk,
-    mut device: DeviceRuntime<VirtualIo>,
-    handle: DeviceHandle,
+    mut transport: MqttTransport,
+    mut runtime: CRuntime,
+    device_id: String,
     hub: Arc<PanelHub>,
     commands: Receiver<EngineCommand>,
 ) {
-    let mut healthy = true;
+    let (download_sender, download_receiver) = mpsc::sync_channel(DOWNLOAD_QUEUE_CAPACITY);
+    let started = Instant::now();
+    let mut next_request_id = 1_u64;
+    let mut downloads = BTreeMap::<String, Vec<u8>>::new();
+    let mut active_download = None::<String>;
+    let mut published_seq = runtime
+        .snapshot()
+        .ok()
+        .and_then(|snapshot| snapshot.get("seq").and_then(Value::as_u64))
+        .unwrap_or(0);
+
+    if let Err(error) = runtime.tick(0) {
+        hub.error(format!("initial runtime tick failed: {error}"));
+    }
 
     loop {
-        match commands.recv_timeout(POLL_INTERVAL) {
-            Ok(EngineCommand { action, reply }) => {
-                let result = execute_command(&mut app, &mut device, handle, &hub, action);
-                let _ = reply.send(result);
+        match commands.recv_timeout(LOOP_INTERVAL) {
+            Ok(command) => {
+                let result = execute_command(
+                    &mut runtime,
+                    &mut transport,
+                    &device_id,
+                    &mut next_request_id,
+                    &hub,
+                    &mut published_seq,
+                    command.id,
+                    command.method,
+                    command.params,
+                );
+                let _ = command.reply.send(result);
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = app.close(handle);
-                let _ = device.close();
-                return;
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if let Err(error) = receive_mqtt(&mut transport, &mut runtime, &hub, &mut published_seq) {
+            hub.error(error);
+        }
+        if let Err(error) = handle_host_actions(
+            &mut runtime,
+            &mut transport,
+            &download_sender,
+            &mut downloads,
+            &mut active_download,
+            &hub,
+            &mut published_seq,
+        ) {
+            hub.error(error);
+        }
+        while let Ok(event) = download_receiver.try_recv() {
+            if let Err(error) = handle_download_event(
+                &mut runtime,
+                &mut transport,
+                event,
+                &mut downloads,
+                active_download.as_deref(),
+                &hub,
+                &mut published_seq,
+            ) {
+                hub.error(error);
             }
         }
 
-        if healthy {
-            if let Err(error) = poll_idle(&mut app, &mut device, handle, &hub) {
-                healthy = !error.connection_failed;
-                record_engine_error(&hub, None, None, error.message, error.connection_failed);
-            }
+        let now_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        if let Err(error) = runtime.tick(now_ms) {
+            hub.error(format!("runtime tick failed: {error}"));
+        } else if let Err(error) =
+            flush_committed(&mut runtime, &mut transport, &hub, &mut published_seq, None)
+        {
+            hub.error(error);
         }
     }
+
+    let _ = transport.close();
 }
 
-struct PollFailure {
-    message: String,
-    connection_failed: bool,
-}
-
-impl PollFailure {
-    fn new(context: &str, error: SdkError) -> Self {
-        Self {
-            message: format!("{context}: {error}"),
-            connection_failed: is_connection_failure(error.kind),
-        }
-    }
-}
-
-fn poll_idle(
-    app: &mut AppSdk,
-    device: &mut DeviceRuntime<VirtualIo>,
-    handle: DeviceHandle,
+#[allow(clippy::too_many_arguments)]
+fn execute_command(
+    runtime: &mut CRuntime,
+    transport: &mut MqttTransport,
+    device_id: &str,
+    next_request_id: &mut u64,
     hub: &PanelHub,
-) -> Result<(), PollFailure> {
-    if let Some(poll) = device
-        .poll()
-        .map_err(|error| PollFailure::new("device poll failed", error))?
-    {
-        observe_device_poll(hub, poll);
+    published_seq: &mut u64,
+    id: String,
+    method: String,
+    params: Value,
+) -> CommandResult {
+    let request_id = *next_request_id;
+    *next_request_id = next_request_id.saturating_add(1);
+    let frame = Frame::req(
+        Addr::new("client", PANEL_CLIENT_ID),
+        Addr::new("device", device_id),
+        request_id,
+        json!({
+            "request_id": request_id,
+            "method": method,
+            "params": params,
+        }),
+    );
+    if let Err(error) = runtime.feed_frame(&frame) {
+        return CommandResult::engine_error(id, error);
     }
-
-    if let Some(message) = app
-        .recv(handle)
-        .map_err(|error| PollFailure::new("app receive failed", error))?
-    {
-        observe_idle_app_message(hub, message);
+    let response = match flush_committed(runtime, transport, hub, published_seq, Some(request_id)) {
+        Ok(response) => response,
+        Err(error) => return CommandResult::engine_error(id, error),
+    };
+    let accepted_seq = runtime
+        .snapshot()
+        .ok()
+        .and_then(|snapshot| snapshot.get("seq").and_then(Value::as_u64))
+        .unwrap_or(*published_seq);
+    match response {
+        Some(payload) => CommandResult::from_payload(id, payload, accepted_seq),
+        None => CommandResult::engine_error(id, "C runtime did not emit a Response"),
     }
+}
 
-    update_device_snapshot(hub, device);
+fn receive_mqtt(
+    transport: &mut MqttTransport,
+    runtime: &mut CRuntime,
+    hub: &PanelHub,
+    published_seq: &mut u64,
+) -> Result<(), String> {
+    loop {
+        let frame = transport
+            .try_recv_frame()
+            .map_err(|error| format!("MQTT receive failed: {error}"))?;
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        runtime
+            .feed_frame(&frame)
+            .map_err(|error| format!("C runtime rejected MQTT frame: {error}"))?;
+        flush_committed(runtime, transport, hub, published_seq, None)?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_host_actions(
+    runtime: &mut CRuntime,
+    transport: &mut MqttTransport,
+    download_sender: &SyncSender<DownloadEvent>,
+    downloads: &mut BTreeMap<String, Vec<u8>>,
+    active_download: &mut Option<String>,
+    hub: &PanelHub,
+    published_seq: &mut u64,
+) -> Result<(), String> {
+    while let Some(action) = runtime.poll_host_action()? {
+        match action {
+            HostAction::Download { job_id, url } => {
+                downloads.clear();
+                *active_download = Some(job_id.clone());
+                download::start(job_id, url, download_sender.clone());
+            }
+            HostAction::LoadGcode { job_id } => {
+                if let Some(bytes) = downloads.remove(&job_id) {
+                    runtime.load_gcode(&job_id, &bytes)?;
+                } else {
+                    runtime.download_failed(&job_id, "downloaded G-code is unavailable")?;
+                }
+                flush_committed(runtime, transport, hub, published_seq, None)?;
+            }
+        }
+    }
     Ok(())
 }
 
-fn is_connection_failure(kind: SdkErrorKind) -> bool {
-    matches!(
-        kind,
-        SdkErrorKind::Transport
-            | SdkErrorKind::Disconnected
-            | SdkErrorKind::Closed
-            | SdkErrorKind::Io
-    )
+#[allow(clippy::too_many_arguments)]
+fn handle_download_event(
+    runtime: &mut CRuntime,
+    transport: &mut MqttTransport,
+    event: DownloadEvent,
+    downloads: &mut BTreeMap<String, Vec<u8>>,
+    active_download: Option<&str>,
+    hub: &PanelHub,
+    published_seq: &mut u64,
+) -> Result<(), String> {
+    let event_job = match &event {
+        DownloadEvent::Progress { job_id, .. }
+        | DownloadEvent::Complete { job_id, .. }
+        | DownloadEvent::Failed { job_id, .. } => job_id,
+    };
+    if active_download != Some(event_job.as_str()) {
+        return Ok(());
+    }
+    match event {
+        DownloadEvent::Progress {
+            job_id,
+            bytes_received,
+            bytes_total,
+        } => runtime.download_progress(&job_id, bytes_received, bytes_total)?,
+        DownloadEvent::Complete { job_id, bytes } => {
+            downloads.insert(job_id.clone(), bytes);
+            runtime.download_complete(&job_id)?;
+        }
+        DownloadEvent::Failed { job_id, reason } => {
+            runtime.download_failed(&job_id, &reason)?;
+        }
+    }
+    flush_committed(runtime, transport, hub, published_seq, None)?;
+    Ok(())
 }
 
-fn execute_command(
-    app: &mut AppSdk,
-    device: &mut DeviceRuntime<VirtualIo>,
-    handle: DeviceHandle,
+fn flush_committed(
+    runtime: &mut CRuntime,
+    transport: &mut MqttTransport,
     hub: &PanelHub,
-    action: PanelAction,
-) -> CommandResult {
-    let (method, params) = action.request();
-    let request_id = match app.send(handle, method, params.clone()) {
-        Ok(request_id) => request_id,
-        Err(error) => {
-            let message = format!("app send failed for {method}: {error}");
-            record_engine_error(hub, None, Some(method), message.clone(), true);
-            return CommandResult::engine_failure(action, None, message);
-        }
-    };
+    published_seq: &mut u64,
+    local_request_id: Option<u64>,
+) -> Result<Option<Value>, String> {
+    let response = route_outputs(runtime, transport, local_request_id)?;
+    let snapshot = runtime.snapshot()?;
+    let seq = snapshot
+        .get("seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "C runtime snapshot has no numeric seq".to_string())?;
+    if seq > *published_seq {
+        hub.publish_runtime(snapshot);
+        *published_seq = seq;
+    }
+    Ok(response)
+}
 
-    hub.update(|snapshot| {
-        snapshot.last_request_id = Some(request_id);
-        snapshot.last_method = Some(method.to_string());
-        snapshot.last_response = None;
-        snapshot.last_error = None;
-    });
-    hub.log(
-        "app_to_device",
-        "info",
-        Some(request_id),
-        Some(method),
-        request_log_summary(method, &params),
-    );
-
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    let mut device_handled = false;
-    let mut expected_events = None;
+fn route_outputs(
+    runtime: &mut CRuntime,
+    transport: &mut MqttTransport,
+    local_request_id: Option<u64>,
+) -> Result<Option<Value>, String> {
     let mut response = None;
-    let mut event_count = 0;
-
-    while Instant::now() < deadline {
-        match device.poll() {
-            Ok(Some(poll)) => {
-                if let ObservedDevicePoll::Handled {
-                    request_id: observed,
-                    event_count: expected,
-                } = observe_device_poll(hub, poll)
-                {
-                    if observed == request_id {
-                        device_handled = true;
-                        expected_events = Some(expected);
-                    }
-                }
+    while let Some(frame) = runtime.poll_frame()? {
+        if frame.target.role == "client" && frame.target.id == PANEL_CLIENT_ID {
+            if frame.kind == Kind::Resp && frame.request_id == local_request_id {
+                response = Some(frame.payload);
             }
-            Ok(None) => {}
-            Err(error) => {
-                let message = format!("device poll failed while waiting for {method}: {error}");
-                record_engine_error(hub, Some(request_id), Some(method), message.clone(), true);
-                return CommandResult::engine_failure(action, Some(request_id), message);
-            }
+            continue;
         }
-
-        match app.recv(handle) {
-            Ok(Some(AppMessage::Response {
-                request_id: observed,
-                response: observed_response,
-            })) if observed == request_id => {
-                log_app_response(hub, request_id, &observed_response);
-                response = Some(observed_response);
-            }
-            Ok(Some(AppMessage::Event { method, params })) => {
-                event_count += 1;
-                log_app_event(hub, Some(request_id), &method, &params);
-            }
-            Ok(Some(AppMessage::Failed {
-                request_id: observed,
-                reason,
-            })) if observed == request_id => {
-                let message = format!("request {request_id} failed: {reason}");
-                record_engine_error(hub, Some(request_id), Some(method), message.clone(), false);
-                return CommandResult::engine_failure(action, Some(request_id), message);
-            }
-            Ok(Some(other)) => observe_idle_app_message(hub, other),
-            Ok(None) => {}
-            Err(error) => {
-                let message = format!("app receive failed while waiting for {method}: {error}");
-                record_engine_error(hub, Some(request_id), Some(method), message.clone(), true);
-                return CommandResult::engine_failure(action, Some(request_id), message);
-            }
-        }
-
-        update_device_snapshot(hub, device);
-
-        if device_handled
-            && response.is_some()
-            && expected_events.is_some_and(|expected| event_count >= expected)
-        {
-            break;
-        }
-        thread::sleep(POLL_INTERVAL);
+        transport
+            .send_frame(frame)
+            .map_err(|error| format!("MQTT send failed: {error}"))?;
     }
-
-    let Some(response) = response else {
-        let message = format!("{method} timed out waiting for Response");
-        record_engine_error(hub, Some(request_id), Some(method), message.clone(), false);
-        return CommandResult::engine_failure(action, Some(request_id), message);
-    };
-
-    if !device_handled
-        || expected_events
-            .map(|expected| event_count < expected)
-            .unwrap_or(true)
-    {
-        let message = format!(
-            "{method} received Response but timed out waiting for {expected_events:?} Event(s)"
-        );
-        record_engine_error(hub, Some(request_id), Some(method), message.clone(), false);
-        return CommandResult::engine_failure(action, Some(request_id), message);
-    }
-
-    CommandResult {
-        action: action.as_str().to_string(),
-        ok: response.is_ok(),
-        request_id: Some(request_id),
-        response: Some(response),
-        event_count,
-        error: None,
-    }
-}
-
-enum ObservedDevicePoll {
-    Handled {
-        request_id: RequestId,
-        event_count: usize,
-    },
-    Other,
-}
-
-fn observe_device_poll(hub: &PanelHub, poll: DevicePoll) -> ObservedDevicePoll {
-    match poll {
-        DevicePoll::Handled {
-            request_id,
-            method,
-            response,
-            events,
-            ..
-        } => {
-            let level = if response.is_ok() { "info" } else { "error" };
-            hub.log(
-                "system",
-                level,
-                Some(request_id),
-                Some(method.as_str()),
-                format!(
-                    "device handled request: {}; emitted {} Event(s)",
-                    response_log_summary(&response),
-                    events.len()
-                ),
-            );
-            ObservedDevicePoll::Handled {
-                request_id,
-                event_count: events.len(),
-            }
-        }
-        DevicePoll::Other(incoming) => {
-            hub.log(
-                "system",
-                "info",
-                None,
-                None,
-                format!("device observed unsolicited inbound: {incoming:?}"),
-            );
-            ObservedDevicePoll::Other
-        }
-    }
-}
-
-fn observe_idle_app_message(hub: &PanelHub, message: AppMessage) {
-    match message {
-        AppMessage::Response {
-            request_id,
-            response,
-        } => log_app_response(hub, request_id, &response),
-        AppMessage::Event { method, params } => {
-            log_app_event(hub, None, &method, &params);
-        }
-        AppMessage::Failed { request_id, reason } => {
-            let message = format!("request {request_id} failed: {reason}");
-            record_engine_error(hub, Some(request_id), None, message, false);
-        }
-    }
-}
-
-fn log_app_response(hub: &PanelHub, request_id: RequestId, response: &Response) {
-    let response_value = serde_json::to_value(response)
-        .unwrap_or_else(|error| json!({ "serialization_error": error.to_string() }));
-    let protocol_error = match &response.result {
-        ResponseResult::Ok(_) => None,
-        ResponseResult::Err(error) => Some(error.message.clone()),
-    };
-    hub.update(|snapshot| {
-        snapshot.last_request_id = Some(request_id);
-        snapshot.last_response = Some(response_value);
-        snapshot.last_error = protocol_error.clone();
-    });
-    hub.log(
-        "device_to_app",
-        if response.is_ok() { "info" } else { "error" },
-        Some(request_id),
-        None,
-        response_log_summary(response),
-    );
-}
-
-fn log_app_event(
-    hub: &PanelHub,
-    request_id: Option<RequestId>,
-    method: &iot_proto_core::Method,
-    params: &Value,
-) {
-    hub.log(
-        "device_to_app",
-        "info",
-        request_id,
-        Some(method.as_str()),
-        format!("event {} params={params}", method.as_str()),
-    );
-}
-
-fn update_device_snapshot(hub: &PanelHub, device: &DeviceRuntime<VirtualIo>) {
-    let snapshot = device_snapshot(device.behavior());
-    hub.update(|state| state.device = snapshot);
-}
-
-fn record_engine_error(
-    hub: &PanelHub,
-    request_id: Option<RequestId>,
-    method: Option<&str>,
-    message: String,
-    connection_failed: bool,
-) {
-    hub.update(|snapshot| {
-        if connection_failed {
-            snapshot.connection_status = "error".to_string();
-        }
-        snapshot.last_error = Some(message.clone());
-    });
-    hub.log("error", "error", request_id, method, message);
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -386,26 +341,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_failure_never_fabricates_a_response() {
-        let result = CommandResult::engine_failure(
-            PanelAction::GetStatus,
-            Some(7),
-            "transport failed".to_string(),
-        );
-        assert!(result.is_engine_failure());
-        assert!(!result.ok);
-        assert_eq!(result.request_id, Some(7));
-        assert!(result.response.is_none());
-        assert_eq!(result.error.as_deref(), Some("transport failed"));
-    }
+    fn command_result_preserves_protocol_success_error_and_acceptance_seq() {
+        let success = CommandResult::from_payload("a".to_string(), json!({ "ok": {"n": 1} }), 9);
+        assert!(success.ok);
+        assert_eq!(success.accepted_seq, Some(9));
+        assert_eq!(success.result.unwrap()["n"], 1);
 
-    #[test]
-    fn malformed_messages_do_not_stop_the_panel_engine() {
-        assert!(!is_connection_failure(SdkErrorKind::Protocol));
-        assert!(!is_connection_failure(SdkErrorKind::InvalidFrame));
-        assert!(!is_connection_failure(SdkErrorKind::InvalidJson));
-        assert!(is_connection_failure(SdkErrorKind::Transport));
-        assert!(is_connection_failure(SdkErrorKind::Disconnected));
-        assert!(is_connection_failure(SdkErrorKind::Closed));
+        let failure = CommandResult::from_payload(
+            "b".to_string(),
+            json!({ "err": {"kind": "bad_params", "message": "no"} }),
+            10,
+        );
+        assert!(!failure.ok);
+        assert_eq!(failure.accepted_seq, Some(10));
+        assert_eq!(failure.error.unwrap()["kind"], "bad_params");
     }
 }

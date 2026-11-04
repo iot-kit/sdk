@@ -1,23 +1,24 @@
-use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use tungstenite::{Message, WebSocket};
 
-use super::engine::EngineCommand;
+use super::engine::{CommandResult, EngineCommand};
 use super::html;
-use super::model::{PanelAction, PanelHub};
+use super::model::{runtime_message, PanelHub};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_BODY_BYTES: usize = 8 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024;
+const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const COMMAND_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
-const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
 const SECURITY_HEADERS: &str = concat!(
     "Cache-Control: no-store\r\n",
     "X-Content-Type-Options: nosniff\r\n",
@@ -26,11 +27,17 @@ const SECURITY_HEADERS: &str = concat!(
     "Content-Security-Policy: default-src 'self'; ",
     "script-src 'self' 'unsafe-inline'; ",
     "style-src 'self' 'unsafe-inline'; ",
-    "img-src 'self' data:; connect-src 'self'; ",
+    "connect-src 'self' ws:; img-src 'self' data:; ",
     "base-uri 'none'; frame-ancestors 'none'\r\n"
 );
 
 pub fn bind(address: SocketAddr) -> io::Result<TcpListener> {
+    if !address.ip().is_loopback() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "panel listener must be loopback-only",
+        ));
+    }
     TcpListener::bind(address)
 }
 
@@ -44,402 +51,344 @@ pub fn serve(
         let commands = commands.clone();
         let hub = Arc::clone(&hub);
         if let Err(error) = thread::Builder::new()
-            .name("iot-panel-http".to_string())
+            .name("iot-panel-connection".to_string())
             .spawn(move || handle_connection(stream, commands, hub))
         {
-            eprintln!("iot-panel: cannot spawn HTTP connection worker: {error}");
+            eprintln!("iot-panel: cannot spawn connection worker: {error}");
         }
     }
     Ok(())
 }
 
-fn handle_connection(stream: TcpStream, commands: SyncSender<EngineCommand>, hub: Arc<PanelHub>) {
+fn handle_connection(
+    mut stream: TcpStream,
+    commands: SyncSender<EngineCommand>,
+    hub: Arc<PanelHub>,
+) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-    let mut reader = match stream.try_clone() {
-        Ok(reader) => reader,
-        Err(error) => {
-            let _ = write_error(&stream, 500, &format!("cannot read request: {error}"));
-            return;
+    if matches!(peek_path(&stream), Ok(Some(path)) if path == "/api/ws") {
+        if let Err(error) = serve_websocket(stream, commands, hub) {
+            eprintln!("iot-panel WebSocket closed: {error}");
         }
-    };
+        return;
+    }
 
-    let request = match read_request(&mut reader) {
+    let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(error) => {
-            let _ = write_error(&stream, error.status, &error.message);
+            let _ = write_error(&mut stream, error.status, &error.message);
             return;
         }
     };
-
-    if let Err(error) = route(&stream, request, commands, hub) {
-        let _ = write_error(&stream, error.status, &error.message);
+    if let Err(error) = route_http(&mut stream, request, commands, hub) {
+        let _ = write_error(&mut stream, error.status, &error.message);
     }
 }
 
-fn route(
-    stream: &TcpStream,
+fn serve_websocket(
+    stream: TcpStream,
+    commands: SyncSender<EngineCommand>,
+    hub: Arc<PanelHub>,
+) -> Result<(), String> {
+    let mut socket = tungstenite::accept(stream).map_err(|error| error.to_string())?;
+    socket
+        .get_mut()
+        .set_read_timeout(Some(WS_POLL_INTERVAL))
+        .map_err(|error| error.to_string())?;
+    let (snapshot, updates) = hub.subscribe_snapshot();
+    let mut last_seq = snapshot.runtime["seq"].as_u64().unwrap_or(0);
+    send_json(&mut socket, &runtime_message("snapshot", &snapshot.runtime))?;
+
+    loop {
+        loop {
+            match updates.try_recv() {
+                Ok(update) => {
+                    let seq = update["seq"].as_u64().unwrap_or(0);
+                    if seq > last_seq {
+                        send_json(&mut socket, &update)?;
+                        last_seq = seq;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(
+                        "state subscriber lagged; reconnect for a fresh snapshot".to_string()
+                    )
+                }
+            }
+        }
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                if text.len() > MAX_WS_MESSAGE_BYTES {
+                    send_json(
+                        &mut socket,
+                        &CommandResult::engine_error(
+                            "invalid".to_string(),
+                            "WebSocket command exceeds 16 KiB",
+                        ),
+                    )?;
+                    continue;
+                }
+                let result = match parse_ws_command(text.as_bytes()) {
+                    Ok(command) => dispatch_command(command, &commands),
+                    Err(error) => CommandResult::engine_error("invalid".to_string(), error),
+                };
+                send_json(&mut socket, &result)?;
+            }
+            Ok(Message::Close(_)) => return Ok(()),
+            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
+                socket.flush().map_err(|error| error.to_string())?;
+            }
+            Ok(Message::Binary(_)) => {
+                send_json(
+                    &mut socket,
+                    &CommandResult::engine_error(
+                        "invalid".to_string(),
+                        "binary WebSocket messages are unsupported",
+                    ),
+                )?;
+            }
+            Ok(Message::Frame(_)) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                return Ok(())
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+fn send_json(
+    socket: &mut WebSocket<TcpStream>,
+    value: &impl serde::Serialize,
+) -> Result<(), String> {
+    let text = serde_json::to_string(value).map_err(|error| error.to_string())?;
+    socket
+        .send(Message::Text(text.into()))
+        .map_err(|error| error.to_string())
+}
+
+fn dispatch_command(command: WsCommand, commands: &SyncSender<EngineCommand>) -> CommandResult {
+    let id = command.id;
+    let (reply_sender, reply_receiver) = mpsc::channel();
+    let engine_command = EngineCommand {
+        id: id.clone(),
+        method: command.method,
+        params: command.params,
+        reply: reply_sender,
+    };
+    if let Err(error) = commands.try_send(engine_command) {
+        let message = match error {
+            TrySendError::Full(_) => "panel engine command queue is full",
+            TrySendError::Disconnected(_) => "panel engine is unavailable",
+        };
+        return CommandResult::engine_error(id, message);
+    }
+    match reply_receiver.recv_timeout(COMMAND_WAIT_TIMEOUT) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            CommandResult::engine_error(id, "panel engine command timed out")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            CommandResult::engine_error(id, "panel engine disconnected")
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WsCommand {
+    v: u8,
+    #[serde(rename = "type")]
+    message_type: String,
+    id: String,
+    method: String,
+    params: Value,
+}
+
+fn parse_ws_command(bytes: &[u8]) -> Result<WsCommand, String> {
+    let command: WsCommand =
+        serde_json::from_slice(bytes).map_err(|error| format!("invalid command JSON: {error}"))?;
+    if command.v != 1 || command.message_type != "command" {
+        return Err("command requires v=1 and type=command".to_string());
+    }
+    if command.id.is_empty() || command.id.len() > 128 {
+        return Err("command id must contain 1..=128 bytes".to_string());
+    }
+    if command.method.is_empty() || command.method.len() > 128 {
+        return Err("command method must contain 1..=128 bytes".to_string());
+    }
+    if !command.params.is_object() {
+        return Err("command params must be an object".to_string());
+    }
+    Ok(command)
+}
+
+fn route_http(
+    stream: &mut TcpStream,
     request: HttpRequest,
     commands: SyncSender<EngineCommand>,
     hub: Arc<PanelHub>,
 ) -> Result<(), HttpError> {
-    match select_route(&request.method, &request.path)? {
-        Route::Page => write_response(
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/") => write_response(
             stream,
             200,
             "text/html; charset=utf-8",
             html::PAGE.as_bytes(),
-        )
-        .map_err(io_error),
-        Route::State => {
-            let body = serde_json::to_vec(&hub.snapshot()).map_err(|error| {
-                HttpError::new(500, format!("state serialization failed: {error}"))
-            })?;
-            write_response(stream, 200, "application/json; charset=utf-8", &body).map_err(io_error)
+        ),
+        ("GET", "/api/state") => {
+            let body = serde_json::to_vec(&hub.snapshot())
+                .map_err(|error| HttpError::new(500, error.to_string()))?;
+            write_response(stream, 200, "application/json; charset=utf-8", &body)
         }
-        Route::Command => execute_http_command(stream, &request.body, commands),
-        Route::Events => {
-            stream_events(stream, hub).map_err(io_error)?;
-            Ok(())
+        ("POST", "/api/command") => {
+            let command =
+                parse_ws_command(&request.body).map_err(|error| HttpError::new(400, error))?;
+            let result = dispatch_command(command, &commands);
+            let body = serde_json::to_vec(&result)
+                .map_err(|error| HttpError::new(500, error.to_string()))?;
+            write_response(stream, 200, "application/json; charset=utf-8", &body)
         }
-        Route::Favicon => write_empty(stream, 204).map_err(io_error),
+        ("GET", "/favicon.ico") => write_response(stream, 204, "text/plain", &[]),
+        ("GET", "/api/ws") => Err(HttpError::new(426, "WebSocket upgrade required")),
+        _ => Err(HttpError::new(404, "route not found")),
     }
 }
 
-fn execute_http_command(
-    stream: &TcpStream,
-    body: &[u8],
-    commands: SyncSender<EngineCommand>,
-) -> Result<(), HttpError> {
-    let action = parse_command_body(body)?;
-    let (reply_sender, reply_receiver) = mpsc::channel();
-    commands
-        .try_send(EngineCommand {
-            action,
-            reply: reply_sender,
-        })
-        .map_err(|error| match error {
-            TrySendError::Full(_) => HttpError::new(503, "panel engine command queue is full"),
-            TrySendError::Disconnected(_) => HttpError::new(503, "panel engine is unavailable"),
-        })?;
-
-    let result =
-        reply_receiver
-            .recv_timeout(COMMAND_WAIT_TIMEOUT)
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => {
-                    HttpError::new(504, "panel engine command timed out")
-                }
-                mpsc::RecvTimeoutError::Disconnected => {
-                    HttpError::new(503, "panel engine disconnected before replying")
-                }
-            })?;
-
-    let status = if result.is_engine_failure() { 502 } else { 200 };
-    let body = serde_json::to_vec(&result)
-        .map_err(|error| HttpError::new(500, format!("command serialization failed: {error}")))?;
-    write_response(stream, status, "application/json; charset=utf-8", &body).map_err(io_error)
-}
-
-fn stream_events(mut stream: &TcpStream, hub: Arc<PanelHub>) -> io::Result<()> {
-    let subscriber = hub.subscribe();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n{}",
-        SECURITY_HEADERS
-    )?;
-    stream.write_all(b"X-Accel-Buffering: no\r\n\r\n")?;
-    stream.flush()?;
-
+fn peek_path(stream: &TcpStream) -> io::Result<Option<String>> {
+    let mut buffer = [0_u8; MAX_HEADER_BYTES];
+    let deadline = Instant::now() + IO_TIMEOUT;
     loop {
-        match subscriber.recv_timeout(SSE_HEARTBEAT) {
-            Ok(event) => {
-                let data = serde_json::to_string(&event).map_err(io::Error::other)?;
-                write!(stream, "event: log\ndata: {data}\n\n")?;
-                stream.flush()?;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                stream.write_all(b": heartbeat\n\n")?;
-                stream.flush()?;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        let read = stream.peek(&mut buffer)?;
+        if let Some(line_end) = buffer[..read]
+            .windows(2)
+            .position(|window| window == b"\r\n")
+        {
+            let line = std::str::from_utf8(&buffer[..line_end])
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "request line is not UTF-8"))?;
+            let mut parts = line.split_whitespace();
+            let _method = parts.next();
+            return Ok(parts.next().map(str::to_string));
         }
+        if read == buffer.len() || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
-fn parse_command_body(body: &[u8]) -> Result<PanelAction, HttpError> {
-    let command: CommandBody = serde_json::from_slice(body)
-        .map_err(|error| HttpError::new(400, format!("invalid command JSON: {error}")))?;
-    PanelAction::parse(command.action.trim())
-        .map_err(|error| HttpError::new(400, format!("invalid command: {error}")))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CommandBody {
-    action: String,
-}
-
-#[derive(Debug)]
 struct HttpRequest {
     method: String,
     path: String,
     body: Vec<u8>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct RequestHead {
-    method: String,
-    path: String,
-    headers: BTreeMap<String, String>,
-}
-
-impl RequestHead {
-    fn content_length(&self) -> Result<usize, HttpError> {
-        if self.headers.contains_key("transfer-encoding") {
-            return Err(HttpError::new(400, "Transfer-Encoding is not supported"));
-        }
-        let Some(value) = self.headers.get("content-length") else {
-            return Ok(0);
-        };
-        let length = value
-            .parse::<usize>()
-            .map_err(|_| HttpError::new(400, "invalid Content-Length"))?;
-        if length > MAX_BODY_BYTES {
-            return Err(HttpError::new(413, "request body exceeds 8 KiB"));
-        }
-        Ok(length)
-    }
-}
-
 fn read_request(reader: &mut impl Read) -> Result<HttpRequest, HttpError> {
-    let (head_bytes, body_prefix) = read_head(reader)?;
-    let head = parse_request_head(&head_bytes)?;
-    let content_length = head.content_length()?;
-    let body = read_body(reader, &body_prefix, content_length)?;
-    Ok(HttpRequest {
-        method: head.method,
-        path: head.path,
-        body,
-    })
-}
-
-fn read_head(reader: &mut impl Read) -> Result<(Vec<u8>, Vec<u8>), HttpError> {
-    let mut buffer = Vec::new();
+    let mut bytes = Vec::new();
     let mut chunk = [0_u8; 4096];
-
-    loop {
+    let header_end = loop {
         let read = reader
             .read(&mut chunk)
-            .map_err(|error| io_read_error("cannot read request", error))?;
+            .map_err(|error| HttpError::new(400, format!("cannot read request: {error}")))?;
         if read == 0 {
-            return Err(HttpError::new(
-                400,
-                "request ended before headers completed",
-            ));
+            return Err(HttpError::new(400, "request ended before headers"));
         }
-        buffer.extend_from_slice(&chunk[..read]);
-
-        if let Some(header_end) = find_header_end(&buffer) {
-            if header_end > MAX_HEADER_BYTES {
-                return Err(HttpError::new(431, "request headers exceed 16 KiB"));
-            }
-            let body_prefix = buffer.split_off(header_end + 4);
-            buffer.truncate(header_end);
-            return Ok((buffer, body_prefix));
+        bytes.extend_from_slice(&chunk[..read]);
+        if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index;
         }
-        if buffer.len() > MAX_HEADER_BYTES {
+        if bytes.len() > MAX_HEADER_BYTES {
             return Err(HttpError::new(431, "request headers exceed 16 KiB"));
         }
-    }
-}
-
-fn read_body(
-    reader: &mut impl Read,
-    body_prefix: &[u8],
-    content_length: usize,
-) -> Result<Vec<u8>, HttpError> {
-    let mut body = Vec::with_capacity(content_length);
-    let prefix_length = body_prefix.len().min(content_length);
-    body.extend_from_slice(&body_prefix[..prefix_length]);
-
-    while body.len() < content_length {
-        let remaining = content_length - body.len();
-        let mut limited = reader.take(remaining as u64);
-        let read = limited
-            .read_to_end(&mut body)
-            .map_err(|error| io_read_error("cannot read request body", error))?;
-        if read == 0 {
-            return Err(HttpError::new(
-                400,
-                "request body is shorter than Content-Length",
-            ));
-        }
-    }
-    Ok(body)
-}
-
-fn find_header_end(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|window| window == b"\r\n\r\n")
-}
-
-fn parse_request_head(bytes: &[u8]) -> Result<RequestHead, HttpError> {
-    let head = std::str::from_utf8(bytes)
+    };
+    let header = std::str::from_utf8(&bytes[..header_end])
         .map_err(|_| HttpError::new(400, "request headers must be UTF-8"))?;
-    let mut lines = head.split("\r\n");
-    let request_line = lines
+    let mut lines = header.split("\r\n");
+    let mut request_line = lines
         .next()
-        .ok_or_else(|| HttpError::new(400, "missing request line"))?;
-    let mut request_parts = request_line.split(' ');
-    let method = request_parts
+        .ok_or_else(|| HttpError::new(400, "missing request line"))?
+        .split_whitespace();
+    let method = request_line
         .next()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| HttpError::new(400, "missing HTTP method"))?;
-    let path = request_parts
+        .ok_or_else(|| HttpError::new(400, "missing method"))?
+        .to_string();
+    let path = request_line
         .next()
-        .filter(|value| value.starts_with('/'))
-        .ok_or_else(|| HttpError::new(400, "invalid HTTP request target"))?;
-    let version = request_parts
+        .filter(|path| path.starts_with('/'))
+        .ok_or_else(|| HttpError::new(400, "invalid path"))?
+        .to_string();
+    let version = request_line
         .next()
         .ok_or_else(|| HttpError::new(400, "missing HTTP version"))?;
-    if request_parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return Err(HttpError::new(400, "invalid HTTP request line"));
+    if version != "HTTP/1.1" || request_line.next().is_some() {
+        return Err(HttpError::new(400, "invalid request line"));
     }
-    if method.bytes().any(|byte| !byte.is_ascii_uppercase()) {
-        return Err(HttpError::new(400, "HTTP method must be uppercase ASCII"));
-    }
-
-    let mut headers = BTreeMap::new();
+    let mut content_length = 0_usize;
     for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with([' ', '\t']) {
-            return Err(HttpError::new(400, "folded HTTP headers are not supported"));
-        }
         let (name, value) = line
             .split_once(':')
-            .ok_or_else(|| HttpError::new(400, "malformed HTTP header"))?;
-        if !valid_header_name(name) {
-            return Err(HttpError::new(400, "invalid HTTP header name"));
+            .ok_or_else(|| HttpError::new(400, "malformed header"))?;
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value
+                .trim()
+                .parse()
+                .map_err(|_| HttpError::new(400, "invalid Content-Length"))?;
         }
-        let name = name.to_ascii_lowercase();
-        if headers.contains_key(&name) {
-            return Err(HttpError::new(400, "duplicate HTTP header"));
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(HttpError::new(400, "Transfer-Encoding is unsupported"));
         }
-        headers.insert(name, value.trim().to_string());
     }
-
-    Ok(RequestHead {
-        method: method.to_string(),
-        path: path.split('?').next().unwrap_or(path).to_string(),
-        headers,
-    })
-}
-
-fn valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
+    if content_length > MAX_BODY_BYTES {
+        return Err(HttpError::new(413, "request body exceeds 16 KiB"));
+    }
+    let body_start = header_end + 4;
+    let mut body = bytes[body_start..].to_vec();
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let read = reader
+            .take(remaining as u64)
+            .read_to_end(&mut body)
+            .map_err(|error| HttpError::new(400, error.to_string()))?;
+        if read == 0 {
+            return Err(HttpError::new(400, "request body is truncated"));
+        }
+    }
+    body.truncate(content_length);
+    Ok(HttpRequest { method, path, body })
 }
 
 fn write_response(
-    mut stream: &TcpStream,
+    stream: &mut TcpStream,
     status: u16,
     content_type: &str,
     body: &[u8],
-) -> io::Result<()> {
+) -> Result<(), HttpError> {
+    let reason = match status {
+        200 => "OK",
+        204 => "No Content",
+        _ => "Error",
+    };
     write!(
         stream,
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{}",
-        reason_phrase(status),
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
         body.len(),
         SECURITY_HEADERS
-    )?;
-    stream.write_all(b"\r\n")?;
-    stream.write_all(body)?;
-    stream.flush()
+    )
+    .and_then(|_| stream.write_all(body))
+    .map_err(|error| HttpError::new(500, error.to_string()))
 }
 
-fn write_empty(mut stream: &TcpStream, status: u16) -> io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nConnection: close\r\n{}\r\n",
-        reason_phrase(status),
-        SECURITY_HEADERS
-    )?;
-    stream.flush()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
-    Page,
-    State,
-    Command,
-    Events,
-    Favicon,
-}
-
-fn select_route(method: &str, path: &str) -> Result<Route, HttpError> {
-    let (allowed_method, route) = match path {
-        "/" => ("GET", Route::Page),
-        "/api/state" => ("GET", Route::State),
-        "/api/command" => ("POST", Route::Command),
-        "/api/events" => ("GET", Route::Events),
-        "/favicon.ico" => ("GET", Route::Favicon),
-        _ => return Err(HttpError::new(404, "not found")),
-    };
-    if method == allowed_method {
-        Ok(route)
-    } else {
-        Err(HttpError::new(405, "method not allowed"))
-    }
-}
-
-fn write_error(stream: &TcpStream, status: u16, message: &str) -> io::Result<()> {
-    let body = serde_json::to_vec(&json!({ "ok": false, "error": message }))
-        .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"internal error\"}".to_vec());
+fn write_error(stream: &mut TcpStream, status: u16, message: &str) -> Result<(), HttpError> {
+    let body = serde_json::to_vec(&json!({ "error": message }))
+        .map_err(|error| HttpError::new(500, error.to_string()))?;
     write_response(stream, status, "application/json; charset=utf-8", &body)
 }
 
-fn reason_phrase(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        204 => "No Content",
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        413 => "Payload Too Large",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "Error",
-    }
-}
-
-#[derive(Debug)]
 struct HttpError {
     status: u16,
     message: String,
@@ -454,124 +403,21 @@ impl HttpError {
     }
 }
 
-fn io_error(error: io::Error) -> HttpError {
-    HttpError::new(500, format!("HTTP write failed: {error}"))
-}
-
-fn io_read_error(context: &str, error: io::Error) -> HttpError {
-    if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-        HttpError::new(408, "request read timed out")
-    } else {
-        HttpError::new(400, format!("{context}: {error}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panel::engine::CommandResult;
-    use std::io::Cursor;
-
-    fn post_request(headers: &str, body: &[u8]) -> Vec<u8> {
-        let mut request =
-            format!("POST /api/command HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n").into_bytes();
-        request.extend_from_slice(body);
-        request
-    }
 
     #[test]
-    fn parses_bounded_post_request() {
-        let body = br#"{"action":"jog"}"#;
-        let raw = post_request(&format!("Content-Length: {}\r\n", body.len()), body);
-        let mut cursor = Cursor::new(raw);
-        let request = read_request(&mut cursor).unwrap();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/api/command");
-        assert_eq!(request.body, body);
-    }
-
-    #[test]
-    fn parses_query_string_out_of_route_path() {
-        let raw = b"GET /api/state?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        let head = parse_request_head(&raw[..raw.len() - 4]).unwrap();
-        assert_eq!(head.path, "/api/state");
-    }
-
-    #[test]
-    fn rejects_ambiguous_or_unsupported_framing() {
-        for raw in [
-            b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx".as_slice(),
-            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
-        ] {
-            let mut cursor = Cursor::new(raw);
-            assert!(read_request(&mut cursor).is_err());
-        }
-    }
-
-    #[test]
-    fn rejects_non_utf8_headers() {
-        let raw = b"GET / HTTP/1.1\r\nX-Test: \xff\r\n\r\n";
-        let head_end = find_header_end(raw).unwrap();
-        assert!(parse_request_head(&raw[..head_end]).is_err());
-    }
-
-    #[test]
-    fn rejects_oversized_headers_and_body_declarations() {
-        let mut oversized_head = b"GET / HTTP/1.1\r\nX-Fill: ".to_vec();
-        oversized_head.extend(std::iter::repeat_n(b'a', MAX_HEADER_BYTES));
-        oversized_head.extend_from_slice(b"\r\n\r\n");
-        assert_eq!(
-            read_request(&mut Cursor::new(oversized_head))
-                .unwrap_err()
-                .status,
-            431
+    fn websocket_command_contract_is_strict() {
+        let valid = br#"{"v":1,"type":"command","id":"1","method":"device.job.load","params":{}}"#;
+        assert!(parse_ws_command(valid).is_ok());
+        assert!(
+            parse_ws_command(br#"{"v":2,"type":"command","id":"1","method":"x","params":{}}"#)
+                .is_err()
         );
-
-        let body = vec![b'x'; MAX_BODY_BYTES + 1];
-        let too_large = post_request(&format!("Content-Length: {}\r\n", body.len()), &body);
-        assert_eq!(
-            read_request(&mut Cursor::new(too_large))
-                .unwrap_err()
-                .status,
-            413
-        );
-    }
-
-    #[test]
-    fn command_json_requires_only_a_known_action() {
-        assert_eq!(
-            parse_command_body(br#"{"action":"download"}"#).unwrap(),
-            PanelAction::Download
-        );
-        assert!(parse_command_body(br#"{"action":"jog","extra":true}"#).is_err());
-        assert!(parse_command_body(br#"{"action":"unknown"}"#).is_err());
-        assert!(parse_command_body(br#"{"action":1}"#).is_err());
-    }
-
-    #[test]
-    fn command_result_preserves_protocol_errors_as_http_success() {
-        let result = CommandResult {
-            action: "start".to_string(),
-            ok: false,
-            request_id: Some(4),
-            response: Some(iot_proto_core::Response::err(
-                4,
-                iot_proto_core::ProtoError::new(
-                    iot_proto_core::ErrorKind::BadParams,
-                    "load a job first",
-                ),
-            )),
-            event_count: 0,
-            error: None,
-        };
-        assert!(!result.is_engine_failure());
-    }
-
-    #[test]
-    fn known_paths_reject_wrong_methods_with_405() {
-        assert_eq!(select_route("POST", "/api/state").unwrap_err().status, 405);
-        assert_eq!(select_route("GET", "/api/command").unwrap_err().status, 405);
-        assert_eq!(select_route("DELETE", "/").unwrap_err().status, 405);
-        assert_eq!(select_route("GET", "/missing").unwrap_err().status, 404);
+        assert!(parse_ws_command(
+            br#"{"v":1,"type":"command","id":"1","method":"x","params":{},"extra":1}"#
+        )
+        .is_err());
     }
 }

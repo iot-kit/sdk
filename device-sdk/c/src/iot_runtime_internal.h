@@ -1,0 +1,90 @@
+#ifndef IOT_RUNTIME_INTERNAL_H
+#define IOT_RUNTIME_INTERNAL_H
+
+#include "iot_device.h"
+#include "iot_frame.h"
+#include "iot_gcode.h"
+
+#define IOT_TX_CAPACITY 64U
+#define IOT_TX_FRAME_CAPACITY 4096U
+#define IOT_HOST_ACTION_CAPACITY 8U
+#define IOT_OBSERVER_CAPACITY 8U
+
+typedef enum job_phase {
+    JOB_EMPTY,
+    JOB_DOWNLOADING,
+    JOB_DOWNLOADED,
+    JOB_LOADING,
+    JOB_LOADED,
+    JOB_RUNNING,
+    JOB_FINISHED,
+    JOB_FAILED,
+    JOB_CANCELLED
+} job_phase;
+
+typedef struct tx_item {
+    uint8_t data[IOT_TX_FRAME_CAPACITY];
+    size_t len;
+} tx_item;
+
+typedef struct observer {
+    char role[32];
+    char id[129];
+} observer;
+
+struct iot_device {
+    char device_id[129];
+    char runtime_id[32];
+    double time_scale;
+    uint64_t device_seq;
+    uint64_t job_counter;
+    uint64_t last_tick_ms;
+    uint64_t last_emit_ms;
+    bool has_tick;
+
+    job_phase phase;
+    char job_id[64];
+    char failure_reason[256];
+    uint64_t bytes_received;
+    uint64_t bytes_total;
+    bool total_known;
+    unsigned percent;
+
+    double x;
+    double y;
+    double z;
+    bool jog_active;
+    char jog_axis;
+    double jog_direction;
+    double jog_feedrate;
+
+    iot_motion_plan plan;
+    size_t segment_index;
+    double segment_elapsed_ms;
+    double processed_ms;
+
+    observer observers[IOT_OBSERVER_CAPACITY];
+    size_t observer_count;
+    tx_item tx[IOT_TX_CAPACITY];
+    size_t tx_head;
+    size_t tx_count;
+    iot_device_host_action actions[IOT_HOST_ACTION_CAPACITY];
+    size_t action_head;
+    size_t action_count;
+};
+
+void iot_set_error(iot_device_error *error, iot_device_status code,
+                   const char *message);
+bool iot_json_escape(const char *input, char *out, size_t capacity);
+bool iot_queue_response(iot_device *device, const iot_frame *request,
+                        const char *result_json);
+bool iot_queue_error(iot_device *device, const iot_frame *request,
+                     const char *message);
+bool iot_add_observer(iot_device *device, const iot_frame *request);
+bool iot_emit_to(iot_device *device, const observer *target, bool job,
+                 bool position);
+bool iot_commit(iot_device *device, bool job, bool position);
+bool iot_emit_lifecycle(iot_device *device, const char *method,
+                        const char *params);
+
+#endif

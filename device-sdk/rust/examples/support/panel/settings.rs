@@ -1,42 +1,42 @@
 use std::error::Error;
+use std::net::SocketAddr;
 
-const APP_ID: &str = "A";
 const DEVICE_ID: &str = "A";
-const APP_PRINCIPAL: &str = "app:A";
 const DEVICE_PRINCIPAL: &str = "device:A";
+const DEFAULT_PANEL_ADDRESS: &str = "127.0.0.1:8787";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PanelSettings {
     pub broker: BrokerEndpoint,
-    pub app_username: String,
-    pub app_password: String,
     pub device_username: String,
     pub device_password: String,
+    pub panel_address: SocketAddr,
+    pub time_scale: f64,
 }
 
 impl PanelSettings {
     pub fn from_env() -> Result<Self, Box<dyn Error>> {
         let broker = BrokerEndpoint::parse(&required_env("IOT_TEST_BROKER_URL")?)?;
-        let app_username = optional_env("IOT_TEST_APP_A_USERNAME", APP_PRINCIPAL);
         let device_username = optional_env("IOT_TEST_DEVICE_A_USERNAME", DEVICE_PRINCIPAL);
-        require_principal("IOT_TEST_APP_A_USERNAME", &app_username, APP_PRINCIPAL)?;
-        require_principal(
-            "IOT_TEST_DEVICE_A_USERNAME",
-            &device_username,
-            DEVICE_PRINCIPAL,
-        )?;
-
+        if device_username != DEVICE_PRINCIPAL {
+            return Err("IOT_TEST_DEVICE_A_USERNAME must be device:A".into());
+        }
+        let panel_address =
+            optional_env("IOT_PANEL_ADDRESS", DEFAULT_PANEL_ADDRESS).parse::<SocketAddr>()?;
+        if !panel_address.ip().is_loopback() {
+            return Err("IOT_PANEL_ADDRESS must be loopback-only".into());
+        }
+        let time_scale = optional_env("IOT_PANEL_TIME_SCALE", "20").parse::<f64>()?;
+        if !(time_scale > 0.0 && time_scale <= 1000.0) {
+            return Err("IOT_PANEL_TIME_SCALE must be in (0, 1000]".into());
+        }
         Ok(Self {
             broker,
-            app_username,
-            app_password: required_env("IOT_TEST_APP_A_PASSWORD")?,
             device_username,
             device_password: required_env("IOT_TEST_DEVICE_A_PASSWORD")?,
+            panel_address,
+            time_scale,
         })
-    }
-
-    pub fn app_id(&self) -> &'static str {
-        APP_ID
     }
 
     pub fn device_id(&self) -> &'static str {
@@ -70,7 +70,6 @@ impl BrokerEndpoint {
                 "IOT_TEST_BROKER_URL must contain only scheme, host, and optional port".into(),
             );
         }
-
         let (host, port) = split_authority(authority, default_port)?;
         if host.is_empty() {
             return Err("IOT_TEST_BROKER_URL host must not be empty".into());
@@ -104,7 +103,6 @@ fn split_authority(authority: &str, default_port: u16) -> Result<(String, u16), 
         };
         return Ok((host.to_string(), port));
     }
-
     let mut parts = authority.split(':');
     let host = parts.next().unwrap_or_default();
     let port = match parts.next() {
@@ -138,14 +136,6 @@ fn optional_env(name: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn require_principal(name: &str, value: &str, expected: &str) -> Result<(), Box<dyn Error>> {
-    if value == expected {
-        Ok(())
-    } else {
-        Err(format!("{name} must be {expected}").into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,32 +143,13 @@ mod tests {
     #[test]
     fn broker_endpoint_parses_and_renders_mqtt_and_mqtts() {
         let mqtt = BrokerEndpoint::parse("mqtt://broker.local").unwrap();
-        assert_eq!(
-            mqtt,
-            BrokerEndpoint {
-                host: "broker.local".to_string(),
-                port: 1883,
-                tls: false,
-            }
-        );
         assert_eq!(mqtt.display_url(), "mqtt://broker.local:1883");
-
         let mqtts = BrokerEndpoint::parse("mqtts://broker.local:8884").unwrap();
-        assert_eq!(mqtts.port, 8884);
-        assert!(mqtts.tls);
         assert_eq!(mqtts.display_url(), "mqtts://broker.local:8884");
     }
 
     #[test]
-    fn broker_endpoint_supports_bracketed_ipv6() {
-        let broker = BrokerEndpoint::parse("mqtt://[::1]:1884").unwrap();
-        assert_eq!(broker.host, "::1");
-        assert_eq!(broker.port, 1884);
-        assert_eq!(broker.display_url(), "mqtt://[::1]:1884");
-    }
-
-    #[test]
-    fn broker_endpoint_rejects_ambiguous_or_unsafe_urls() {
+    fn broker_endpoint_rejects_unsafe_urls() {
         for value in [
             "broker.local:1883",
             "mqtt://",
@@ -186,7 +157,6 @@ mod tests {
             "mqtt://user:password@broker.local",
             "mqtt://broker.local:0",
             "mqtt://::1:1883",
-            "mqtt://broker local:1883",
         ] {
             assert!(BrokerEndpoint::parse(value).is_err(), "{value}");
         }

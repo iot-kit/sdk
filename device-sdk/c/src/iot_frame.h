@@ -31,5 +31,15 @@ iot_device_status iot_frame_decode(const uint8_t *json, size_t len,
                                    iot_frame *out);
 size_t iot_frame_encode(const iot_frame *frame, uint8_t *out, size_t capacity);
 bool iot_frame_known_method(const iot_frame *frame);
+bool iot_json_root_string(const uint8_t *json, size_t len, const char *key,
+                          char *out, size_t capacity);
+bool iot_json_root_number(const uint8_t *json, size_t len, const char *key,
+                          double *out);
+bool iot_json_nested_string(const uint8_t *json, size_t len,
+                            const char *object_key, const char *key,
+                            char *out, size_t capacity);
+bool iot_json_nested_number(const uint8_t *json, size_t len,
+                            const char *object_key, const char *key,
+                            double *out);
 
 #endif

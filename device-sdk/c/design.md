@@ -1,58 +1,71 @@
-# C99 device SDK skeleton
+# C99 device runtime
 
 ## Scope
 
-This directory is the D18 device delivery path. It is the seed of the single
-C99 implementation shared by ESP32 and the PC virtual device. The first
-milestone is intentionally narrow: Frame codec plus the public ABI shell. It
-passes consistency vector groups 1 (`frame-roundtrip`) and 2
-(`invalid-frames`) from `../../../protocol/vectors/v0.1.0`.
+This directory is the C delivery/runtime implementation for the PC virtual
+device. The C core owns the only mutable job, motion, and position state; the
+Rust example is a thin host shell for MQTT, HTTP download I/O, WebSocket, and
+UI projection. The shared behavior and ordering contract lives in
+[`../rust/examples/support/panel/runtime-contract.md`](../rust/examples/support/panel/runtime-contract.md).
 
-## Layers
+ESP32 delivery is outside this change. The existing `esp-idf` component
+registration remains a future integration seam, not a claim that the virtual
+runtime has been validated on ESP32.
 
-- `src/iot_device.c`: public C ABI and the zero-I/O Frame codec. The Frame
-  header is parsed and reconstructed; payload bytes remain opaque.
-- `include/iot_device.h`: frozen same-shape ABI. Function names and status
-  values match the Rust FFI contract.
-- `tests/vector_runner.c`: consumes language-neutral protocol fixtures. It
-  never embeds a second copy of expected frame bytes.
-- `CMakeLists.txt`: PC test build with C99, `-Wall -Wextra -Werror`.
-- `esp-idf/CMakeLists.txt`: component registration for the future ESP32 build.
+## Domains
 
-Transport, session, request/response pairing, queue processing, and retries are
-not implemented in this skeleton. `feed_rx` validates an input frame and then
-returns a structured `SDK_ERROR`; valid runtime processing starts with the
-later vector groups.
+- `src/iot_device.c` and `src/iot_frame.h`: bounded Frame JSON codec and the
+  direct-field JSON scanner used at the ABI boundary.
+- `src/iot_runtime.c`: serialized command handling, monotonic ticks, host
+  actions, job phases, jog integration, and simulated plan execution.
+- `src/iot_gcode.c`: bounded parser for the supported maker-desktop G-code
+  subset and the resulting motion plan.
+- `src/iot_projection.c`: Responses, compatibility Events, authoritative
+  `job.state` / `jog.position` projections, observers, and snapshot JSON.
+- `include/iot_device.h`: public C ABI for frame input/output, host callbacks,
+  ticks, and diagnostic snapshots.
+- `tests/vector_runner.c` and `tests/runtime_test.c`: protocol vectors plus the
+  deterministic runtime scenario, including the real maker-desktop raster
+  sample.
+
+Transport remains outside C. MQTT and browser commands both arrive as the same
+Frame shape, while downloads cross the explicit host-action/callback seam.
 
 ## Memory and ownership
 
-The implementation uses no `malloc`, no third-party dependency, and at most
-500 physical lines across the production C/H files. The public device handle
-is a single static instance reset by `iot_device_new` and released by
-`iot_device_free`. `IOT_DEVICE_ARENA_BYTES` is the compile-time fixed arena
-and currently stores the validated config. It will hold inbound frame leases
-when session processing lands. Error messages are static strings and
-`iot_device_free_string` is therefore a no-op.
+Production C uses one static device instance, fixed-capacity observer/output/
+host-action queues, and a fixed motion plan of at most 2048 segments. It does
+not allocate heap memory or retain caller buffers. Polled frame bytes remain
+owned by the runtime until the next poll. Error strings are borrowed and
+`iot_device_free_string` remains a no-op.
 
-## Validation
+The Rust host bounds downloaded G-code at 16 MiB before passing a borrowed byte
+slice to the synchronous load callback. The C parser bounds JSON depth, Frame
+size (8 MiB), line length, segment count, and output frame capacity.
 
-JSON parsing is a bounded C99 parser with explicit depth and input limits.
-Missing required Frame fields, malformed JSON, an event carrying
-`request_id`, or a request/response without `request_id` is rejected. Method
-lookup is separate from Frame decoding: an unknown method is a valid Frame
-that resolves to `method_not_found`, matching the Rust oracle rather than
-misclassifying it as a malformed frame. More than 8 MiB is rejected before
-parsing. The current vector run covers eight roundtrip fixtures and four
-invalid-frame cases.
+## Supported behavior
 
-## Build
+The runtime implements download, load, start, cancel, continuous jog, stop,
+status snapshot/observer registration, download progress, explicit failure,
+and time-scaled G-code simulation. The parser accepts comments, `G21`, `G90`,
+`G0`/`G1`, `X`/`Y`/`Z`/`F`/`S`, `M3`/`M4`/`M5`, `M8`/`M9`, and return-to-origin
+motion. Unsupported motion modes and words fail the job explicitly; this is
+not a general-purpose or xTool-dialect interpreter.
+
+## Validation and build
+
+The Frame parser rejects malformed or duplicate required fields, nested fields
+masquerading as direct params, embedded NUL strings at the C boundary, invalid
+request/event IDs, and oversized input. Unknown methods remain valid Frames
+and receive a structured protocol error from the runtime.
+
+From the SDK repository root:
 
 ```sh
-cmake -S sdk/device-sdk/c -B sdk/device-sdk/c/build -DCMAKE_BUILD_TYPE=Debug
-cmake --build sdk/device-sdk/c/build
-ctest --test-dir sdk/device-sdk/c/build --output-on-failure
+cmake -S device-sdk/c -B /tmp/iot-device-c-build -DCMAKE_BUILD_TYPE=Debug
+cmake --build /tmp/iot-device-c-build
+ctest --test-dir /tmp/iot-device-c-build --output-on-failure
 ```
 
-The next C milestone implements vector groups 3-4: request/response pairing
-and bounded queue behavior. The two negative vectors remain untouched until a
-future protocol decision changes D19.
+The Rust `mqtt` feature also compiles these C sources through `build.rs`; no
+separate installed C library is required for the panel example.
