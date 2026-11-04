@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -78,12 +79,12 @@ func TestMQTTEndToEndFrameRoundTrip(t *testing.T) {
 
 	// device:A 连接，订 down，收到后回 up。
 	devClient := rawClient(t, brokerURL, "device:A", devPass)
-	deviceGot := make(chan []byte, 1)
+	deviceGot := make(chan []byte, 16)
 	subscribeRaw(t, devClient, channel.DownTopic(deviceID), func(p []byte) { deviceGot <- p })
 
 	// app:A 连接，订 recv。
 	appClient := rawClient(t, brokerURL, "app:A", appPass)
-	appGot := make(chan []byte, 1)
+	appGot := make(chan []byte, 16)
 	subscribeRaw(t, appClient, channel.AppRecvTopic(appID), func(p []byte) { appGot <- p })
 
 	// app 发 Frame -> 云 -> device。
@@ -101,6 +102,24 @@ func TestMQTTEndToEndFrameRoundTrip(t *testing.T) {
 	}
 	if string(appFrame) != string(respFrame) {
 		t.Fatalf("app frame re-encoded:\n got %s\nwant %s", appFrame, respFrame)
+	}
+
+	// A burst must remain FIFO and complete well below the former 5-second
+	// per-message stall caused by publishing inside Paho's ordered callback.
+	const burstCount = 8
+	burstStarted := time.Now()
+	for i := 0; i < burstCount; i++ {
+		frame := []byte(fmt.Sprintf(`{"source":{"role":"device","id":"A"},"target":{"role":"client","id":"A"},"kind":"event","payload":{"relay_burst":%d}}`, i))
+		publishRaw(t, devClient, channel.UpTopic(deviceID), frame)
+	}
+	for i := 0; i < burstCount; i++ {
+		want := fmt.Sprintf(`{"source":{"role":"device","id":"A"},"target":{"role":"client","id":"A"},"kind":"event","payload":{"relay_burst":%d}}`, i)
+		if got := string(mustReceive(t, appGot, "app did not receive MQTT relay burst")); got != want {
+			t.Fatalf("burst frame %d out of order:\n got %s\nwant %s", i, got, want)
+		}
+	}
+	if elapsed := time.Since(burstStarted); elapsed >= 8*time.Second {
+		t.Fatalf("MQTT relay burst took %v, want <8s", elapsed)
 	}
 
 	// 删 Grant，两方向都应被拒。

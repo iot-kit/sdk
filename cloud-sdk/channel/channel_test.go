@@ -3,6 +3,7 @@ package channel
 import (
 	"errors"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -117,5 +118,49 @@ func TestMQTTRestoreSubscriptionsUsesRegisteredHandlers(t *testing.T) {
 	defer mu.Unlock()
 	if !restored["app/+/send"] || !restored["iot/+/up"] {
 		t.Fatalf("restored subscriptions = %v", restored)
+	}
+}
+
+func TestIngressDispatcherIsBoundedFIFOAndCloses(t *testing.T) {
+	d := newIngressDispatcher(2)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var got []string
+	handler := func(topic string, _ []byte) {
+		if topic == "first" {
+			close(started)
+			<-release
+		}
+		mu.Lock()
+		got = append(got, topic)
+		mu.Unlock()
+	}
+
+	if err := d.enqueue(ingressMessage{topic: "first", handler: handler}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	for _, topic := range []string{"second", "third"} {
+		if err := d.enqueue(ingressMessage{topic: topic, handler: handler}); err != nil {
+			t.Fatalf("enqueue %s while first handler is blocked: %v", topic, err)
+		}
+	}
+	if err := d.enqueue(ingressMessage{topic: "overflow", handler: handler}); !errors.Is(err, ErrIngressQueueFull) {
+		t.Fatalf("overflow error = %v, want ErrIngressQueueFull", err)
+	}
+	if err := d.enqueue(ingressMessage{topic: "after-overflow", handler: handler}); !errors.Is(err, ErrIngressClosed) {
+		t.Fatalf("post-overflow error = %v, want ErrIngressClosed", err)
+	}
+
+	close(release)
+	d.close()
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"first", "second", "third"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("dispatch order = %v, want %v", got, want)
+	}
+	if err := d.enqueue(ingressMessage{topic: "after-close", handler: handler}); !errors.Is(err, ErrIngressClosed) {
+		t.Fatalf("closed error = %v, want ErrIngressClosed", err)
 	}
 }
