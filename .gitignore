@@ -3,3 +3,6 @@
 .DS_Store
 *.swp
 *.swo
+
+# C 构建产物
+/device-sdk/c/build/
