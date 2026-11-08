@@ -324,7 +324,10 @@ bool iot_frame_known_method(const iot_frame *frame) {
         "device.job.state", "device.jog.position",
         "device.device.machine_state", "device.device.temperature",
         "device.device.fan_status", "device.device.light_status",
-        "device.device.network", "device.device.alarm"
+        "device.device.network", "device.device.alarm",
+        "device.camera.capture", "device.camera.cancel",
+        "device.camera.get_status", "device.camera.state",
+        "device.camera.captured"
     };
     size_t i;
     if (frame == NULL || !frame->has_method) return false;
@@ -430,4 +433,64 @@ bool iot_json_nested_number(const uint8_t *json, size_t len,
            direct_value(json, len, object_key, &object, &object_len) &&
            direct_value(object, object_len, key, &value, &value_len) &&
            value_number(value, value_len, out);
+}
+
+bool iot_json_path3_string(const uint8_t *json, size_t len,
+                           const char *key1, const char *key2,
+                           const char *key3, char *out, size_t capacity) {
+    const uint8_t *level1;
+    const uint8_t *level2;
+    const uint8_t *value;
+    size_t level1_len;
+    size_t level2_len;
+    size_t value_len;
+    return json != NULL && key1 != NULL && key2 != NULL && key3 != NULL &&
+           out != NULL &&
+           direct_value(json, len, key1, &level1, &level1_len) &&
+           direct_value(level1, level1_len, key2, &level2, &level2_len) &&
+           direct_value(level2, level2_len, key3, &value, &value_len) &&
+           value_string(value, value_len, out, capacity);
+}
+
+bool iot_json_path4_string(const uint8_t *json, size_t len,
+                           const char *key1, const char *key2,
+                           const char *key3, const char *key4,
+                           char *out, size_t capacity) {
+    const uint8_t *level1;
+    const uint8_t *level2;
+    const uint8_t *level3;
+    const uint8_t *value;
+    size_t level1_len;
+    size_t level2_len;
+    size_t level3_len;
+    size_t value_len;
+    return json != NULL && key1 != NULL && key2 != NULL && key3 != NULL &&
+           key4 != NULL && out != NULL &&
+           direct_value(json, len, key1, &level1, &level1_len) &&
+           direct_value(level1, level1_len, key2, &level2, &level2_len) &&
+           direct_value(level2, level2_len, key3, &level3, &level3_len) &&
+           direct_value(level3, level3_len, key4, &value, &value_len) &&
+           value_string(value, value_len, out, capacity);
+}
+
+bool iot_json_path3_value(const uint8_t *json, size_t len,
+                          const char *key1, const char *key2,
+                          const char *key3, char *out, size_t capacity) {
+    const uint8_t *level1;
+    const uint8_t *level2;
+    const uint8_t *value;
+    size_t level1_len;
+    size_t level2_len;
+    size_t value_len;
+    if (json == NULL || key1 == NULL || key2 == NULL || key3 == NULL ||
+        out == NULL ||
+        !direct_value(json, len, key1, &level1, &level1_len) ||
+        !direct_value(level1, level1_len, key2, &level2, &level2_len) ||
+        !direct_value(level2, level2_len, key3, &value, &value_len) ||
+        value_len + 1U > capacity) {
+        return false;
+    }
+    memcpy(out, value, value_len);
+    out[value_len] = '\0';
+    return true;
 }

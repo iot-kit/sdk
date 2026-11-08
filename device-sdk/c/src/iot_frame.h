@@ -41,5 +41,15 @@ bool iot_json_nested_string(const uint8_t *json, size_t len,
 bool iot_json_nested_number(const uint8_t *json, size_t len,
                             const char *object_key, const char *key,
                             double *out);
+bool iot_json_path3_string(const uint8_t *json, size_t len,
+                           const char *key1, const char *key2,
+                           const char *key3, char *out, size_t capacity);
+bool iot_json_path4_string(const uint8_t *json, size_t len,
+                           const char *key1, const char *key2,
+                           const char *key3, const char *key4,
+                           char *out, size_t capacity);
+bool iot_json_path3_value(const uint8_t *json, size_t len,
+                          const char *key1, const char *key2,
+                          const char *key3, char *out, size_t capacity);
 
 #endif

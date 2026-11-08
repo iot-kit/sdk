@@ -9,6 +9,7 @@ const STATUS_OK: i32 = 0;
 const HOST_NONE: i32 = 0;
 const HOST_DOWNLOAD: i32 = 1;
 const HOST_LOAD_GCODE: i32 = 2;
+const HOST_UPLOAD_CAMERA: i32 = 3;
 
 #[repr(C)]
 struct CDevice {
@@ -31,7 +32,11 @@ struct CError {
 struct CHostAction {
     kind: i32,
     job_id: [c_char; 64],
+    capture_id: [c_char; 64],
+    image_id: [c_char; 256],
     value: [c_char; 2048],
+    headers_json: [c_char; 1024],
+    fixture_id: [c_char; 64],
 }
 
 #[link(name = "iot-device-c", kind = "static")]
@@ -78,6 +83,20 @@ unsafe extern "C" {
         gcode_len: usize,
         error: *mut CError,
     ) -> bool;
+    fn iot_device_camera_upload_complete(
+        device: *mut CDevice,
+        capture_id: *const c_char,
+        captured_at: *const c_char,
+        error: *mut CError,
+    ) -> bool;
+    fn iot_device_camera_upload_failed(
+        device: *mut CDevice,
+        capture_id: *const c_char,
+        code: *const c_char,
+        message: *const c_char,
+        retryable: bool,
+        error: *mut CError,
+    ) -> bool;
     fn iot_device_snapshot_json(
         device: *mut CDevice,
         out: *mut u8,
@@ -88,8 +107,20 @@ unsafe extern "C" {
 }
 
 pub enum HostAction {
-    Download { job_id: String, url: String },
-    LoadGcode { job_id: String },
+    Download {
+        job_id: String,
+        url: String,
+    },
+    LoadGcode {
+        job_id: String,
+    },
+    UploadCamera {
+        capture_id: String,
+        image_id: String,
+        url: String,
+        headers_json: String,
+        fixture_id: String,
+    },
 }
 
 pub struct CRuntime {
@@ -165,7 +196,11 @@ impl CRuntime {
         let mut action = CHostAction {
             kind: HOST_NONE,
             job_id: [0; 64],
+            capture_id: [0; 64],
+            image_id: [0; 256],
             value: [0; 2048],
+            headers_json: [0; 1024],
+            fixture_id: [0; 64],
         };
         let mut error = empty_error();
         // SAFETY: output pointers are valid for the call.
@@ -185,6 +220,13 @@ impl CRuntime {
                 url: c_array(&action.value)?,
             })),
             HOST_LOAD_GCODE => Ok(Some(HostAction::LoadGcode { job_id })),
+            HOST_UPLOAD_CAMERA => Ok(Some(HostAction::UploadCamera {
+                capture_id: c_array(&action.capture_id)?,
+                image_id: c_array(&action.image_id)?,
+                url: c_array(&action.value)?,
+                headers_json: c_array(&action.headers_json)?,
+                fixture_id: c_array(&action.fixture_id)?,
+            })),
             other => Err(format!("unknown C host action kind: {other}")),
         }
     }
@@ -247,6 +289,51 @@ impl CRuntime {
                 job_id.as_ptr(),
                 gcode.as_ptr(),
                 gcode.len(),
+                &mut error,
+            )
+        };
+        result(ok, &error)
+    }
+
+    pub fn camera_upload_complete(
+        &mut self,
+        capture_id: &str,
+        captured_at: &str,
+    ) -> Result<(), String> {
+        let capture_id = c_string(capture_id)?;
+        let captured_at = c_string(captured_at)?;
+        let mut error = empty_error();
+        // SAFETY: strings live through the call and runtime is uniquely borrowed.
+        let ok = unsafe {
+            iot_device_camera_upload_complete(
+                self.inner.as_ptr(),
+                capture_id.as_ptr(),
+                captured_at.as_ptr(),
+                &mut error,
+            )
+        };
+        result(ok, &error)
+    }
+
+    pub fn camera_upload_failed(
+        &mut self,
+        capture_id: &str,
+        code: &str,
+        message: &str,
+        retryable: bool,
+    ) -> Result<(), String> {
+        let capture_id = c_string(capture_id)?;
+        let code = c_string(code)?;
+        let message = c_string(message)?;
+        let mut error = empty_error();
+        // SAFETY: strings live through the call and runtime is uniquely borrowed.
+        let ok = unsafe {
+            iot_device_camera_upload_failed(
+                self.inner.as_ptr(),
+                capture_id.as_ptr(),
+                code.as_ptr(),
+                message.as_ptr(),
+                retryable,
                 &mut error,
             )
         };

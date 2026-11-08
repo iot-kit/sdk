@@ -22,6 +22,15 @@ typedef enum job_phase {
     JOB_CANCELLED
 } job_phase;
 
+typedef enum camera_phase {
+    CAMERA_IDLE,
+    CAMERA_CAPTURING,
+    CAMERA_UPLOADING,
+    CAMERA_READY,
+    CAMERA_FAILED,
+    CAMERA_CANCELLED
+} camera_phase;
+
 typedef struct tx_item {
     uint8_t data[IOT_TX_FRAME_CAPACITY];
     size_t len;
@@ -34,13 +43,29 @@ typedef struct observer {
 
 struct iot_device {
     char device_id[129];
+    char camera_id[129];
     char runtime_id[32];
+    char camera_runtime_id[64];
     double time_scale;
     uint64_t device_seq;
     uint64_t job_counter;
+    uint64_t camera_seq;
+    uint64_t capture_counter;
     uint64_t last_tick_ms;
     uint64_t last_emit_ms;
     bool has_tick;
+
+    camera_phase camera_phase;
+    uint64_t camera_request_id;
+    bool camera_has_request;
+    char capture_id[64];
+    char image_id[256];
+    char workspace_id[64];
+    char placement_revision[64];
+    char captured_at[64];
+    char camera_reason_code[64];
+    char camera_reason_message[256];
+    bool camera_reason_retryable;
 
     job_phase phase;
     char job_id[64];
@@ -65,6 +90,8 @@ struct iot_device {
 
     observer observers[IOT_OBSERVER_CAPACITY];
     size_t observer_count;
+    observer camera_observers[IOT_OBSERVER_CAPACITY];
+    size_t camera_observer_count;
     tx_item tx[IOT_TX_CAPACITY];
     size_t tx_head;
     size_t tx_count;
@@ -80,11 +107,19 @@ bool iot_queue_response(iot_device *device, const iot_frame *request,
                         const char *result_json);
 bool iot_queue_error(iot_device *device, const iot_frame *request,
                      const char *message);
+bool iot_queue_camera_response(iot_device *device, const iot_frame *request,
+                               const char *result_json);
+bool iot_queue_camera_error(iot_device *device, const iot_frame *request,
+                            const char *message);
 bool iot_add_observer(iot_device *device, const iot_frame *request);
+bool iot_add_camera_observer(iot_device *device, const iot_frame *request);
 bool iot_emit_to(iot_device *device, const observer *target, bool job,
                  bool position);
 bool iot_commit(iot_device *device, bool job, bool position);
 bool iot_emit_lifecycle(iot_device *device, const char *method,
                         const char *params);
+bool iot_emit_camera_to(iot_device *device, const observer *target);
+bool iot_camera_commit(iot_device *device);
+bool iot_emit_camera_captured(iot_device *device);
 
 #endif

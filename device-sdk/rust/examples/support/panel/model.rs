@@ -112,6 +112,7 @@ pub fn runtime_message(message_type: &str, runtime: &Value) -> Value {
         "type": message_type,
         "runtime_id": runtime.get("runtime_id").cloned().unwrap_or(Value::Null),
         "seq": runtime.get("seq").cloned().unwrap_or(Value::Null),
+        "camera_seq": runtime.get("camera_seq").cloned().unwrap_or(Value::Null),
         "state": runtime.get("state").cloned().unwrap_or(Value::Null),
     })
 }
@@ -146,6 +147,7 @@ mod tests {
         json!({
             "runtime_id": "boot-test",
             "seq": seq,
+            "camera_seq": 0,
             "state": { "job": { "phase": "empty" }, "position": {} },
         })
     }
@@ -163,6 +165,7 @@ mod tests {
         let message = updates.recv().unwrap();
         assert_eq!(message["type"], "state");
         assert_eq!(message["seq"], 2);
+        assert_eq!(message["camera_seq"], 0);
         assert_eq!(message["state"]["job"]["phase"], "empty");
     }
 

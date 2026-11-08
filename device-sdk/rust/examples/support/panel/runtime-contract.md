@@ -6,18 +6,19 @@ device console. It replaces the former `VirtualIo` demo behavior for
 
 ## Boundaries
 
-- The C device runtime is the only mutable source of device, job, and position
-  state. One engine thread serializes MQTT requests, WebSocket commands, host
-  download callbacks, and monotonic clock ticks.
-- MQTT still uses `MqttTransport` and the existing maker-cloud relay and grant
-  path. The browser WebSocket is a loopback-only UI channel and is never used
-  by maker-desktop.
+- The C device runtime is the only mutable source of device, job, position, and
+  simulated camera state. One engine thread serializes MQTT requests,
+  WebSocket commands, host I/O callbacks, and monotonic clock ticks.
+- Main (`device:A`) and camera (`device:camera-A`) each use an independent
+  `MqttTransport`, credential, and Frame source identity. They may run in one
+  process, but never share a principal or connection. The browser WebSocket is
+  a loopback-only UI channel and is never used by maker-desktop.
 - Rust under `device-sdk/rust/src` is frozen. The Rust example owns only network
   and HTTP adapters, C ABI wiring, and UI projection; it has no second job or
   jog state machine.
-- Frame, Router, Domain, relay, common SDK, and app SDK facade contracts remain
-  unchanged. The classical protocol change is additive and event-only, except
-  for the additive `job_id` in an accepted download result.
+- Frame, Router, Domain trait, relay, common SDK, and app SDK facade contracts
+  remain unchanged. The classical protocol additions are the CameraDomain,
+  camera event shapes, and `job_id` in an accepted download result.
 
 ## State and ordering
 
@@ -25,6 +26,12 @@ Every committed C state transition increments a runtime-local `device_seq`.
 One transition may emit both job and position projections with the same
 sequence. Consumers therefore keep independent job and position watermarks.
 `runtime_id` changes on process restart and resets both watermarks.
+
+Camera ordering is independent: camera transitions increment `camera_seq` and
+carry `camera_runtime_id`. Consumers keep a camera watermark separate from job
+and position, keyed by `(camera_id, camera_runtime_id)`. The aggregate panel
+snapshot exposes both `seq` and `camera_seq`; either advancing publishes a new
+WebSocket state.
 
 `job_id` is assigned when a download is accepted and remains stable through a
 terminal phase. Job phases are:
@@ -46,6 +53,12 @@ the request source and registers that source as an observer for later state
 events. Reconnect uses this snapshot; sparse sequence gaps do not trigger an
 automatic refresh.
 
+`device.camera.get_status` follows the same response-then-snapshot rule for the
+camera endpoint and registers only the requesting camera observer. Capture IDs
+remain stable across request retries; a transport reconnect explicitly closes
+and recreates the handle/connection, then recovers from authoritative main and
+camera snapshots rather than replaying side effects.
+
 ## Host I/O and simulated processing
 
 An accepted download asks the host adapter to stream the presigned URL into a
@@ -53,6 +66,14 @@ bounded private byte buffer. The host reports byte progress and completion back
 to the engine thread. A valid `Content-Length` produces monotonic numeric
 percent; without it the state is indeterminate and never fabricates percent.
 HTTPS uses normal certificate validation.
+
+An accepted camera capture creates a host upload action containing the exact
+presigned PUT URL and signed headers from the request plus the versioned JPEG
+fixture. The Rust adapter applies every header and performs a real HTTP PUT.
+Only a successful HTTP response calls the C completion callback and permits
+`ready`; transport/status errors and the 30-second global timeout call the
+failure callback. Cancellation and late callbacks cannot manufacture a ready image. The fixture is
+`device_rectified`, explicitly simulated, and is not physical-camera evidence.
 
 Load parses the current standard demo dialect: absolute-coordinate `G0`/`G1`
 motion with `X`, `Y`, `Z`, and `F`. Unsupported motion modes fail explicitly;
@@ -85,8 +106,8 @@ After atomically registering the connection, the server first sends a complete
 snapshot and then complete small state messages:
 
 ```json
-{"v":1,"type":"snapshot","runtime_id":"boot-7f2c","seq":43,"state":{"job":{},"position":{}}}
-{"v":1,"type":"state","runtime_id":"boot-7f2c","seq":44,"state":{"job":{},"position":{}}}
+{"v":1,"type":"snapshot","runtime_id":"boot-7f2c","seq":43,"camera_seq":8,"state":{"job":{},"position":{},"camera":{}}}
+{"v":1,"type":"state","runtime_id":"boot-7f2c","seq":44,"camera_seq":8,"state":{"job":{},"position":{},"camera":{}}}
 ```
 
 The page renders these messages directly. It does not poll once per second or
@@ -101,7 +122,9 @@ view of the same snapshot.
 - A command-level integration check uses temporary ports and isolated
   identities to verify the initial WebSocket snapshot, continuous jog and
   stop, real HTTP bytes, all job phases through `finished`, and identical
-  runtime/job/sequence/progress observed through MQTT and WebSocket.
+  runtime/job/sequence/progress observed through MQTT and WebSocket. It also
+  receives the fixed JPEG through a real localhost PUT and requires the camera
+  to reach ready only afterward.
 - The isolated transport check is reported separately from a real
   maker-cloud-authorized app B integration. The latter is never claimed unless
   it actually runs through the shared cloud stack.

@@ -100,6 +100,7 @@ fn serve_websocket(
         .map_err(|error| error.to_string())?;
     let (snapshot, updates) = hub.subscribe_snapshot();
     let mut last_seq = snapshot.runtime["seq"].as_u64().unwrap_or(0);
+    let mut last_camera_seq = snapshot.runtime["camera_seq"].as_u64().unwrap_or(0);
     send_json(&mut socket, &runtime_message("snapshot", &snapshot.runtime))?;
 
     loop {
@@ -107,9 +108,11 @@ fn serve_websocket(
             match updates.try_recv() {
                 Ok(update) => {
                     let seq = update["seq"].as_u64().unwrap_or(0);
-                    if seq > last_seq {
+                    let camera_seq = update["camera_seq"].as_u64().unwrap_or(0);
+                    if seq > last_seq || camera_seq > last_camera_seq {
                         send_json(&mut socket, &update)?;
                         last_seq = seq;
+                        last_camera_seq = camera_seq;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,

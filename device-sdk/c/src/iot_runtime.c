@@ -6,6 +6,7 @@
 #include <string.h>
 
 #define JOG_EMIT_INTERVAL_MS 100U
+#define CAMERA_FIXTURE_ID "bed-main-v1"
 
 static iot_device singleton;
 static bool singleton_live;
@@ -30,6 +31,29 @@ static bool queue_host_action(iot_device *device,
     (void)snprintf(action->job_id, sizeof(action->job_id), "%s",
                    device->job_id);
     (void)snprintf(action->value, sizeof(action->value), "%s", value);
+    device->action_count++;
+    return true;
+}
+
+static bool queue_camera_upload(iot_device *device, const char *url,
+                                const char *headers_json) {
+    size_t index;
+    iot_device_host_action *action;
+    if (device->action_count == IOT_HOST_ACTION_CAPACITY) return false;
+    index = (device->action_head + device->action_count) %
+            IOT_HOST_ACTION_CAPACITY;
+    action = &device->actions[index];
+    memset(action, 0, sizeof(*action));
+    action->kind = IOT_DEVICE_HOST_ACTION_UPLOAD_CAMERA;
+    (void)snprintf(action->capture_id, sizeof(action->capture_id), "%s",
+                   device->capture_id);
+    (void)snprintf(action->image_id, sizeof(action->image_id), "%s",
+                   device->image_id);
+    (void)snprintf(action->value, sizeof(action->value), "%s", url);
+    (void)snprintf(action->headers_json, sizeof(action->headers_json), "%s",
+                   headers_json);
+    (void)snprintf(action->fixture_id, sizeof(action->fixture_id), "%s",
+                   CAMERA_FIXTURE_ID);
     device->action_count++;
     return true;
 }
@@ -199,6 +223,194 @@ static bool handle_status(iot_device *device, const iot_frame *request,
     return true;
 }
 
+static bool camera_active(camera_phase phase) {
+    return phase == CAMERA_CAPTURING || phase == CAMERA_UPLOADING;
+}
+
+static bool handle_camera_capture(iot_device *device,
+                                  const iot_frame *request,
+                                  iot_device_error *error) {
+    char capture_id[64];
+    char device_id[129];
+    char workspace_id[64];
+    char image_id[256];
+    char url[2048];
+    char method[16];
+    char expires_at[64];
+    char content_type[64];
+    char headers_json[1024];
+    char escaped_capture_id[128];
+    char escaped_runtime_id[128];
+    char result[512];
+    bool content_type_ok;
+    if (!iot_json_nested_string(request->payload, request->payload_len,
+                                "params", "capture_id", capture_id,
+                                sizeof(capture_id)) ||
+        !iot_json_nested_string(request->payload, request->payload_len,
+                                "params", "device_id", device_id,
+                                sizeof(device_id)) ||
+        !iot_json_nested_string(request->payload, request->payload_len,
+                                "params", "workspace_id", workspace_id,
+                                sizeof(workspace_id)) ||
+        !iot_json_nested_string(request->payload, request->payload_len,
+                                "params", "image_id", image_id,
+                                sizeof(image_id)) ||
+        !iot_json_path3_string(request->payload, request->payload_len,
+                               "params", "upload", "url", url,
+                               sizeof(url)) ||
+        !iot_json_path3_string(request->payload, request->payload_len,
+                               "params", "upload", "method", method,
+                               sizeof(method)) ||
+        !iot_json_path3_string(request->payload, request->payload_len,
+                               "params", "upload", "expires_at", expires_at,
+                               sizeof(expires_at)) ||
+        !iot_json_path3_value(request->payload, request->payload_len,
+                              "params", "upload", "headers", headers_json,
+                              sizeof(headers_json))) {
+        return iot_queue_camera_error(device, request,
+                                      "invalid camera capture params");
+    }
+    content_type_ok =
+        iot_json_path4_string(request->payload, request->payload_len,
+                              "params", "upload", "headers", "Content-Type",
+                              content_type, sizeof(content_type)) ||
+        iot_json_path4_string(request->payload, request->payload_len,
+                              "params", "upload", "headers", "content-type",
+                              content_type, sizeof(content_type));
+    if (capture_id[0] == '\0' || image_id[0] == '\0' ||
+        workspace_id[0] == '\0' || url[0] == '\0' || expires_at[0] == '\0' ||
+        strcmp(device_id, device->device_id) != 0 ||
+        strcmp(method, "PUT") != 0 || !content_type_ok ||
+        strcmp(content_type, "image/jpeg") != 0 ||
+        (strncmp(url, "http://", 7) != 0 &&
+         strncmp(url, "https://", 8) != 0)) {
+        return iot_queue_camera_error(device, request,
+                                      "camera capture params do not match fixture contract");
+    }
+    if (strcmp(device->capture_id, capture_id) == 0 &&
+        device->camera_phase != CAMERA_IDLE) {
+        observer target;
+        if (!iot_add_camera_observer(device, request) ||
+            !iot_json_escape(capture_id, escaped_capture_id,
+                             sizeof(escaped_capture_id)) ||
+            !iot_json_escape(device->camera_runtime_id, escaped_runtime_id,
+                             sizeof(escaped_runtime_id))) return false;
+        (void)snprintf(target.role, sizeof(target.role), "%s",
+                       request->source_role);
+        (void)snprintf(target.id, sizeof(target.id), "%s",
+                       request->source_id);
+        (void)snprintf(result, sizeof(result),
+                       "{\"accepted\":\"capture\",\"capture_id\":\"%s\","
+                       "\"runtime_id\":\"%s\",\"idempotent\":true}",
+                       escaped_capture_id, escaped_runtime_id);
+        return iot_queue_camera_response(device, request, result) &&
+               iot_emit_camera_to(device, &target);
+    }
+    if (camera_active(device->camera_phase)) {
+        return iot_queue_camera_error(device, request,
+                                      "another camera capture is active");
+    }
+    if (device->action_count == IOT_HOST_ACTION_CAPACITY) {
+        iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                      "camera upload action queue is full");
+        return false;
+    }
+    if (!iot_add_camera_observer(device, request) ||
+        !iot_json_escape(capture_id, escaped_capture_id,
+                         sizeof(escaped_capture_id)) ||
+        !iot_json_escape(device->camera_runtime_id, escaped_runtime_id,
+                         sizeof(escaped_runtime_id))) {
+        return iot_queue_camera_error(device, request,
+                                      "camera observer or capture id is invalid");
+    }
+    device->capture_counter++;
+    device->camera_request_id = request->request_id;
+    device->camera_has_request = true;
+    (void)snprintf(device->capture_id, sizeof(device->capture_id), "%s",
+                   capture_id);
+    (void)snprintf(device->image_id, sizeof(device->image_id), "%s", image_id);
+    (void)snprintf(device->workspace_id, sizeof(device->workspace_id), "%s",
+                   workspace_id);
+    (void)snprintf(device->placement_revision,
+                   sizeof(device->placement_revision), "placement-%" PRIu64,
+                   device->capture_counter);
+    device->captured_at[0] = '\0';
+    device->camera_reason_code[0] = '\0';
+    device->camera_reason_message[0] = '\0';
+    device->camera_reason_retryable = false;
+    device->camera_phase = CAMERA_CAPTURING;
+    (void)snprintf(result, sizeof(result),
+                   "{\"accepted\":\"capture\",\"capture_id\":\"%s\","
+                   "\"runtime_id\":\"%s\"}",
+                   escaped_capture_id, escaped_runtime_id);
+    if (!iot_queue_camera_response(device, request, result) ||
+        !iot_camera_commit(device)) {
+        iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                      "camera capture output queue is full");
+        return false;
+    }
+    device->camera_phase = CAMERA_UPLOADING;
+    if (!iot_camera_commit(device) ||
+        !queue_camera_upload(device, url, headers_json)) {
+        iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                      "camera upload output queue is full");
+        return false;
+    }
+    return true;
+}
+
+static bool handle_camera_cancel(iot_device *device,
+                                 const iot_frame *request,
+                                 iot_device_error *error) {
+    char capture_id[64];
+    char escaped[128];
+    char result[256];
+    if (!iot_json_nested_string(request->payload, request->payload_len,
+                                "params", "capture_id", capture_id,
+                                sizeof(capture_id)) ||
+        !iot_json_escape(capture_id, escaped, sizeof(escaped))) {
+        return iot_queue_camera_error(device, request,
+                                      "capture_id is required");
+    }
+    if (strcmp(capture_id, device->capture_id) != 0 ||
+        !camera_active(device->camera_phase)) {
+        return iot_queue_camera_error(device, request,
+                                      "capture is not active");
+    }
+    device->camera_phase = CAMERA_CANCELLED;
+    (void)snprintf(result, sizeof(result),
+                   "{\"accepted\":\"cancel\",\"capture_id\":\"%s\"}",
+                   escaped);
+    if (!iot_queue_camera_response(device, request, result) ||
+        !iot_camera_commit(device)) {
+        iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                      "camera cancel output queue is full");
+        return false;
+    }
+    return true;
+}
+
+static bool handle_camera_status(iot_device *device,
+                                 const iot_frame *request,
+                                 iot_device_error *error) {
+    observer target;
+    if (!iot_add_camera_observer(device, request)) {
+        return iot_queue_camera_error(device, request,
+                                      "camera observer capacity reached");
+    }
+    (void)snprintf(target.role, sizeof(target.role), "%s",
+                   request->source_role);
+    (void)snprintf(target.id, sizeof(target.id), "%s", request->source_id);
+    if (!iot_queue_camera_response(device, request,
+                                   "{\"accepted\":\"get_status\"}") ||
+        !iot_emit_camera_to(device, &target)) {
+        iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                      "camera status output queue is full");
+        return false;
+    }
+    return true;
+}
+
 iot_device *iot_device_new(const char *config_json, iot_device_error *error) {
     double time_scale = 20.0;
     iot_set_error(error, IOT_DEVICE_STATUS_OK, "");
@@ -238,6 +450,14 @@ iot_device *iot_device_new(const char *config_json, iot_device_error *error) {
     }
     singleton.time_scale = time_scale;
     singleton.phase = JOB_EMPTY;
+    singleton.camera_phase = CAMERA_IDLE;
+    (void)snprintf(singleton.camera_id, sizeof(singleton.camera_id),
+                   "camera-%s", singleton.device_id);
+    (void)snprintf(singleton.camera_runtime_id,
+                   sizeof(singleton.camera_runtime_id), "camera-%s",
+                   singleton.runtime_id);
+    (void)snprintf(singleton.placement_revision,
+                   sizeof(singleton.placement_revision), "unconfirmed");
     singleton_live = true;
     return &singleton;
 }
@@ -263,10 +483,20 @@ bool iot_device_feed_rx(iot_device *device, const uint8_t *frame_json,
             IOT_DEVICE_STATUS_OK ||
         request.kind != IOT_FRAME_REQ ||
         strcmp(request.target_role, "device") != 0 ||
-        strcmp(request.target_id, device->device_id) != 0 ||
         strcmp(request.source_role, "client") != 0 || !request.has_method) {
         iot_set_error(error, IOT_DEVICE_STATUS_INVALID_FRAME,
                   "inbound request frame is invalid for this device");
+        return false;
+    }
+    if (strncmp(request.method, "device.camera.", 14) == 0) {
+        if (strcmp(request.target_id, device->camera_id) != 0) {
+            iot_set_error(error, IOT_DEVICE_STATUS_INVALID_FRAME,
+                          "camera request target does not match camera identity");
+            return false;
+        }
+    } else if (strcmp(request.target_id, device->device_id) != 0) {
+        iot_set_error(error, IOT_DEVICE_STATUS_INVALID_FRAME,
+                      "request target does not match device identity");
         return false;
     }
     if (strcmp(request.method, "device.job.download") == 0) {
@@ -285,8 +515,20 @@ bool iot_device_feed_rx(iot_device *device, const uint8_t *frame_json,
                              request.payload_len);
     } else if (strcmp(request.method, "device.device.get_status") == 0) {
         ok = handle_status(device, &request, error);
+    } else if (strcmp(request.method, "device.camera.capture") == 0) {
+        ok = handle_camera_capture(device, &request, error);
+    } else if (strcmp(request.method, "device.camera.cancel") == 0) {
+        ok = handle_camera_cancel(device, &request, error);
+    } else if (strcmp(request.method, "device.camera.get_status") == 0) {
+        ok = handle_camera_status(device, &request, error);
     } else {
-        ok = iot_queue_error(device, &request, "method is not implemented by virtual runtime");
+        ok = strncmp(request.method, "device.camera.", 14) == 0
+                 ? iot_queue_camera_error(
+                       device, &request,
+                       "method is not implemented by virtual camera runtime")
+                 : iot_queue_error(
+                       device, &request,
+                       "method is not implemented by virtual runtime");
     }
     if (!ok && error != NULL && error->code == IOT_DEVICE_STATUS_OK) {
         iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL, "output queue is full");
@@ -531,6 +773,58 @@ bool iot_device_load_gcode(iot_device *device, const char *job_id,
     if (!iot_commit(device, true, false)) {
         iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
                   "loaded state queue is full");
+        return false;
+    }
+    return true;
+}
+
+bool iot_device_camera_upload_complete(iot_device *device,
+                                       const char *capture_id,
+                                       const char *captured_at,
+                                       iot_device_error *error) {
+    iot_set_error(error, IOT_DEVICE_STATUS_OK, "");
+    if (!live(device) || capture_id == NULL || captured_at == NULL ||
+        strcmp(capture_id, device->capture_id) != 0 ||
+        device->camera_phase != CAMERA_UPLOADING || captured_at[0] == '\0') {
+        iot_set_error(error, IOT_DEVICE_STATUS_INVALID_ARGUMENT,
+                      "camera upload completion is not active");
+        return false;
+    }
+    (void)snprintf(device->captured_at, sizeof(device->captured_at), "%s",
+                   captured_at);
+    device->camera_phase = CAMERA_READY;
+    if (!iot_camera_commit(device) || !iot_emit_camera_captured(device)) {
+        iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                      "camera ready output queue is full");
+        return false;
+    }
+    return true;
+}
+
+bool iot_device_camera_upload_failed(iot_device *device,
+                                     const char *capture_id,
+                                     const char *code,
+                                     const char *message,
+                                     bool retryable,
+                                     iot_device_error *error) {
+    iot_set_error(error, IOT_DEVICE_STATUS_OK, "");
+    if (!live(device) || capture_id == NULL || code == NULL ||
+        message == NULL || strcmp(capture_id, device->capture_id) != 0 ||
+        device->camera_phase != CAMERA_UPLOADING || code[0] == '\0' ||
+        message[0] == '\0') {
+        iot_set_error(error, IOT_DEVICE_STATUS_INVALID_ARGUMENT,
+                      "camera upload failure is not active");
+        return false;
+    }
+    (void)snprintf(device->camera_reason_code,
+                   sizeof(device->camera_reason_code), "%s", code);
+    (void)snprintf(device->camera_reason_message,
+                   sizeof(device->camera_reason_message), "%s", message);
+    device->camera_reason_retryable = retryable;
+    device->camera_phase = CAMERA_FAILED;
+    if (!iot_camera_commit(device)) {
+        iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                      "camera failure output queue is full");
         return false;
     }
     return true;

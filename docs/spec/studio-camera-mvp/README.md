@@ -1,6 +1,7 @@
 # Studio 相机定位与 Qt IoT 接入 MVP
 
-状态：总架构已批准，按任务清单实施；本文件不代表 camera 已完整实现或真机已验证。
+状态：总架构已批准；iot-kit 的 protocol、C 虚拟 camera 与通用 app-ffi 已实现并完成隔离
+验证。本文件不代表 maker-cloud/Qt 集成或真机精度已验证。
 
 ## 场景与范围
 
@@ -26,10 +27,10 @@ ESP32。Electron 只作已验证行为参考，不是新实现结构。
 - 底层 `Session` 有 `reconnect_tick`，但当前 `AppSdk`/`DeviceDispatchService` 门面既不驱动或
   暴露该 tick，也不发连接状态事件；一期已裁决由 Qt worker 显式 close/recreate handle，
   不扩大核心重连接口。
-- C 虚拟设备已跑通单一状态源、HTTP 下载、loopback HTTP/WebSocket、MQTT 云授权和
-  `job.state`/`jog.position` 快照，但没有 camera domain、照片或标定能力。
-- classical 文档已有 camera 蓝图，完整 method 为 `device.camera.*`；当前 Router 未注册
-  CameraDomain，调用 `device.camera.capture` 会得到 `MethodNotFound`。
+- C 虚拟设备以单一状态源提供 job/jog 与独立 camera runtime/seq，已实现 HTTP 下载、
+  预签名 PUT host action、loopback HTTP/WebSocket 和权威快照。
+- classical Router 已注册 `device.camera.*` 的 CameraDomain，严格校验 capture/cancel/
+  get_status shape；Frame、Router 与 Domain trait 未修改。
 - camera 是与主控平级的独立逻辑端点。它可与虚拟主控同进程运行，但必须使用独立
   `camera_id`/设备 principal，并由云侧绑定到 `device_id`，不能把 payload 内的 ID 当鉴权。
 - Frame、Router、Domain trait、`device-sdk/rust/src`、cloud relay 和 App SDK 门面冻结。
@@ -183,7 +184,7 @@ any active phase -> failed | cancelled
   `pixel_to_workspace_mm`。
 - `client_rectification_required`：上传原图；`calibration_asset_id` 必填，宿主先按经审核的
   标定资产校正，再应用同名矩阵；一期后置，不引入 OpenCV。一期虚拟相机只交付
-  `device_rectified` 的版本化已标定真实样例。
+  `device_rectified` 的版本化模拟标定样例。
 - `status` 为 `valid|stale|missing`。只有 valid 且设备、camera、workspace、配置 revision
   全匹配时才能生成依赖照片定位的 CAM；矩阵不可逆、尺寸不符或误差无依据均视为 invalid。
 - 工作区原点、轴向、边界来自设备能力/profile，不能由 Qt 画布自行猜测；跨设备打开工程
@@ -254,7 +255,7 @@ WebEngine、Quick 3D、OpenCV 或第三方依赖。Qt adapter 负责把工程画
 ## 验收
 
 1. 协议 shape 覆盖 accepted、ready、failed、cancelled、get_status 快照、runtime 切换和
-   seq 去重；camera 未实现时不得再把 MethodNotFound 当成功。
+   seq 去重；任何回归出的 MethodNotFound 都不得当成 camera 成功。
 2. 图像 PUT/GET 走真实数据面，MQTT trace 无图像字节；下载内容的 size/hash 与 Event 一致。
 3. 已知虚拟样本的控制点经矩阵映射到预期毫米坐标，误差在样本声明阈值内；错误矩阵、
    stale calibration 和 placement 变化均阻止 CAM/start。
@@ -266,18 +267,17 @@ WebEngine、Quick 3D、OpenCV 或第三方依赖。Qt adapter 负责把工程画
 
 ## 任务
 
-- [ ] 总架构统一 camera endpoint/binding、设备 profile 坐标约定和标定资产格式。
-- [ ] protocol 实现 CameraDomain 与最小 shape/vector 测试。
+- [x] 总架构统一一期 camera endpoint/binding、设备 profile 坐标约定和标定资产格式。
+- [x] protocol 实现 CameraDomain 与最小 shape/vector 测试。
 - [ ] cloud/provision 补 camera principal、main-camera 绑定与 owner-scoped image 资产流程。
-- [ ] C 虚拟 camera 接入已知样本、上传 action、state/captured snapshot 和失败/取消。
+- [x] C 虚拟 camera 接入已知样本、上传 action、state/captured snapshot 和失败/取消。
 - [x] iot-kit/app-ffi 交付通用 C ABI、单连接双 handle 分发与显式 close/recreate 契约。
 - [ ] maker-desktop Qt adapter 接入 app-ffi worker、订阅生命周期、坐标转换与工程/CAM 失效规则。
 - [ ] 完成隔离协议/矩阵/生命周期检查，再由总架构安排共享云闭环；真机硬件另行验收。
 
-## 待总架构统一
+## 后续跨仓与真机落实
 
-- camera principal/ID 命名、main-camera 云绑定和 capability/profile 的权威来源。
-- 设备毫米坐标的 origin/axes、工作区边界、真机标定流程与允许误差。
-- 后续 `client_rectification_required` 的 calibration asset 格式和由哪一层执行校正。
-- camera 端如何取得/使用 presigned PUT headers，以及 ready 后 GET URL 的签发时机。
-- 相机时钟同步来源，以及没有材料移动传感器时 placement 失效的保守触发规则。
+- maker-cloud 落实已批准的 camera principal、main-camera 绑定和 owner-scoped 资产授权。
+- 真机 profile 固化毫米坐标 origin/axes、工作区边界、标定流程与允许误差。
+- 后续 `client_rectification_required` 的 calibration asset 格式和执行层仍需另行批准。
+- 真机相机时钟同步来源和材料移动传感器接入；缺失时继续使用本规格的保守失效规则。

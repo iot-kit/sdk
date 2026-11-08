@@ -36,13 +36,18 @@ typedef struct iot_device_error {
 typedef enum iot_device_host_action_kind {
     IOT_DEVICE_HOST_ACTION_NONE = 0,
     IOT_DEVICE_HOST_ACTION_DOWNLOAD = 1,
-    IOT_DEVICE_HOST_ACTION_LOAD_GCODE = 2
+    IOT_DEVICE_HOST_ACTION_LOAD_GCODE = 2,
+    IOT_DEVICE_HOST_ACTION_UPLOAD_CAMERA = 3
 } iot_device_host_action_kind;
 
 typedef struct iot_device_host_action {
     iot_device_host_action_kind kind;
     char job_id[64];
+    char capture_id[64];
+    char image_id[256];
     char value[2048];
+    char headers_json[1024];
+    char fixture_id[64];
 } iot_device_host_action;
 
 iot_device *iot_device_new(const char *config_json, iot_device_error *out_error);
@@ -68,6 +73,16 @@ bool iot_device_download_failed(iot_device *device, const char *job_id,
 bool iot_device_load_gcode(iot_device *device, const char *job_id,
                            const uint8_t *gcode, size_t gcode_len,
                            iot_device_error *out_error);
+bool iot_device_camera_upload_complete(iot_device *device,
+                                       const char *capture_id,
+                                       const char *captured_at,
+                                       iot_device_error *out_error);
+bool iot_device_camera_upload_failed(iot_device *device,
+                                     const char *capture_id,
+                                     const char *code,
+                                     const char *message,
+                                     bool retryable,
+                                     iot_device_error *out_error);
 bool iot_device_snapshot_json(iot_device *device, uint8_t *out,
                               size_t capacity, size_t *out_len,
                               iot_device_error *out_error);

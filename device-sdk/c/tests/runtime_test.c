@@ -11,19 +11,20 @@ static void require(int condition, const char *message) {
     }
 }
 
-static void feed(iot_device *device, uint64_t request_id, const char *method,
-                 const char *params) {
+static void feed_source_target(iot_device *device, const char *source_id,
+                               const char *target_id, uint64_t request_id,
+                               const char *method, const char *params) {
     char frame[4096];
     iot_device_error error;
     int length = snprintf(
         frame, sizeof(frame),
-        "{\"source\":{\"role\":\"client\",\"id\":\"isolated-app\"},"
-        "\"target\":{\"role\":\"device\",\"id\":\"isolated-device\"},"
+        "{\"source\":{\"role\":\"client\",\"id\":\"%s\"},"
+        "\"target\":{\"role\":\"device\",\"id\":\"%s\"},"
         "\"kind\":\"req\",\"request_id\":%llu,"
         "\"payload\":{\"request_id\":%llu,\"method\":\"%s\","
         "\"params\":%s}}",
-        (unsigned long long)request_id, (unsigned long long)request_id,
-        method, params);
+        source_id, target_id, (unsigned long long)request_id,
+        (unsigned long long)request_id, method, params);
     require(length > 0 && (size_t)length < sizeof(frame), "request encode");
     if (!iot_device_feed_rx(device, (const uint8_t *)frame, (size_t)length,
                             &error)) {
@@ -32,6 +33,18 @@ static void feed(iot_device *device, uint64_t request_id, const char *method,
                 (int)error.message.len, error.message.data);
         require(0, "request feed");
     }
+}
+
+static void feed_target(iot_device *device, const char *target_id,
+                        uint64_t request_id, const char *method,
+                        const char *params) {
+    feed_source_target(device, "isolated-app", target_id, request_id, method,
+                       params);
+}
+
+static void feed(iot_device *device, uint64_t request_id, const char *method,
+                 const char *params) {
+    feed_target(device, "isolated-device", request_id, method, params);
 }
 
 static void feed_raw(iot_device *device, const char *frame) {
@@ -126,6 +139,138 @@ int main(int argc, char **argv) {
     require(strstr(output, "device.job.state") != NULL, "job snapshot event");
     require(strstr(output, "device.jog.position") != NULL,
             "position snapshot event");
+
+    feed_target(device, "camera-isolated-device", 20,
+                "device.camera.get_status", "{}");
+    require(drain(device, output, sizeof(output)) == 2,
+            "camera status output count");
+    require(strstr(output, "device.camera.state") != NULL,
+            "camera snapshot event");
+    require(strstr(output, "\"phase\":\"idle\"") != NULL,
+            "camera starts idle");
+    require(strstr(output, "\"source\":{\"role\":\"device\","
+                           "\"id\":\"camera-isolated-device\"}") != NULL,
+            "camera uses independent frame identity");
+
+    feed_target(
+        device, "camera-isolated-device", 21, "device.camera.capture",
+        "{\"capture_id\":\"cap-1\",\"device_id\":\"isolated-device\","
+        "\"workspace_id\":\"bed-main\",\"image_id\":\"owner/object-1\","
+        "\"upload\":{\"url\":\"https://objects.example/upload\","
+        "\"method\":\"PUT\",\"headers\":{"
+        "\"Content-Type\":\"image/jpeg\",\"x-amz-meta-test\":\"1\"},"
+        "\"expires_at\":\"2026-11-08T12:00:00Z\"}}");
+    require(drain(device, output, sizeof(output)) == 3,
+            "capture response and two state commits");
+    require(strstr(output, "\"phase\":\"capturing\"") != NULL,
+            "capture enters capturing");
+    require(strstr(output, "\"phase\":\"uploading\"") != NULL,
+            "capture enters uploading");
+    require(strstr(output, "\"phase\":\"ready\"") == NULL,
+            "capture is not ready before PUT success");
+    require(iot_device_poll_host_action(device, &action, &error),
+            "camera upload host action");
+    require(action.kind == IOT_DEVICE_HOST_ACTION_UPLOAD_CAMERA,
+            "camera upload action kind");
+    require(strcmp(action.capture_id, "cap-1") == 0,
+            "camera upload capture id");
+    require(strcmp(action.image_id, "owner/object-1") == 0,
+            "camera upload image id");
+    require(strcmp(action.fixture_id, "bed-main-v1") == 0,
+            "camera upload fixture id");
+    require(strstr(action.headers_json, "x-amz-meta-test") != NULL,
+            "camera upload preserves signed headers");
+    require(iot_device_camera_upload_complete(
+                device, "cap-1", "2026-11-08T11:59:42Z", &error),
+            "camera upload complete");
+    require(drain(device, output, sizeof(output)) == 2,
+            "ready state and captured event");
+    require(strstr(output, "\"phase\":\"ready\"") != NULL,
+            "PUT success reaches ready");
+    require(strstr(output, "device.camera.captured") != NULL,
+            "PUT success emits captured");
+    require(strstr(output,
+                   "3cf756156ea37edf16f236a46fb4b8e8e18656e446ad543ceb466453a80afc31")
+                != NULL,
+            "ready state reports fixture hash");
+    snapshot(device, state, sizeof(state));
+    require(strstr(state, "\"camera\":{") != NULL,
+            "runtime snapshot includes camera");
+    require(strstr(state, "\"phase\":\"ready\"") != NULL,
+            "runtime snapshot includes camera ready");
+
+    feed_source_target(device, "second-app", "camera-isolated-device", 1,
+                       "device.camera.get_status", "{}");
+    require(drain(device, output, sizeof(output)) == 2,
+            "second camera observer receives status snapshot");
+
+    feed_target(device, "camera-isolated-device", 22,
+                "device.camera.capture",
+                "{\"capture_id\":\"cap-1\","
+                "\"device_id\":\"isolated-device\","
+                "\"workspace_id\":\"bed-main\","
+                "\"image_id\":\"owner/object-1\",\"upload\":{"
+                "\"url\":\"https://objects.example/upload\","
+                "\"method\":\"PUT\",\"headers\":{"
+                "\"Content-Type\":\"image/jpeg\"},"
+                "\"expires_at\":\"2026-11-08T12:00:00Z\"}}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"idempotent\":true") != NULL,
+            "duplicate capture id is idempotent");
+    require(strstr(output, "second-app") == NULL,
+            "idempotent retry snapshot returns to its request source");
+    require(!iot_device_poll_host_action(device, &action, &error) &&
+                error.code == IOT_DEVICE_STATUS_OK,
+            "duplicate capture does not upload twice");
+
+    feed_target(device, "camera-isolated-device", 23,
+                "device.camera.capture",
+                "{\"capture_id\":\"cap-2\","
+                "\"device_id\":\"isolated-device\","
+                "\"workspace_id\":\"bed-main\","
+                "\"image_id\":\"owner/object-2\",\"upload\":{"
+                "\"url\":\"https://objects.example/expired\","
+                "\"method\":\"PUT\",\"headers\":{"
+                "\"Content-Type\":\"image/jpeg\"},"
+                "\"expires_at\":\"2026-11-08T12:00:00Z\"}}");
+    (void)drain(device, output, sizeof(output));
+    require(iot_device_poll_host_action(device, &action, &error),
+            "failed capture upload action");
+    require(iot_device_camera_upload_failed(
+                device, "cap-2", "upload_expired", "presigned PUT expired",
+                true, &error),
+            "camera upload failure callback");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"phase\":\"failed\"") != NULL,
+            "camera upload failure is visible");
+    require(strstr(output, "\"code\":\"upload_expired\"") != NULL,
+            "camera failure has structured code");
+    require(strstr(output, "\"retryable\":true") != NULL,
+            "camera failure preserves retryability");
+
+    feed_target(device, "camera-isolated-device", 24,
+                "device.camera.capture",
+                "{\"capture_id\":\"cap-3\","
+                "\"device_id\":\"isolated-device\","
+                "\"workspace_id\":\"bed-main\","
+                "\"image_id\":\"owner/object-3\",\"upload\":{"
+                "\"url\":\"https://objects.example/cancel\","
+                "\"method\":\"PUT\",\"headers\":{"
+                "\"Content-Type\":\"image/jpeg\"},"
+                "\"expires_at\":\"2026-11-08T12:00:00Z\"}}");
+    (void)drain(device, output, sizeof(output));
+    require(iot_device_poll_host_action(device, &action, &error),
+            "cancelled capture upload action");
+    feed_target(device, "camera-isolated-device", 25,
+                "device.camera.cancel", "{\"capture_id\":\"cap-3\"}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"phase\":\"cancelled\"") != NULL,
+            "camera cancel reaches terminal state");
+    require(!iot_device_camera_upload_complete(
+                device, "cap-3", "2026-11-08T12:01:00Z", &error),
+            "late upload success cannot replace cancelled state");
+    require(error.code == IOT_DEVICE_STATUS_INVALID_ARGUMENT,
+            "late upload callback is rejected explicitly");
 
     feed_raw(
         device,

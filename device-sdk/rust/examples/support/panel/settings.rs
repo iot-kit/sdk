@@ -3,6 +3,8 @@ use std::net::SocketAddr;
 
 const DEVICE_ID: &str = "A";
 const DEVICE_PRINCIPAL: &str = "device:A";
+const CAMERA_ID: &str = "camera-A";
+const CAMERA_PRINCIPAL: &str = "device:camera-A";
 const DEFAULT_PANEL_ADDRESS: &str = "127.0.0.1:8787";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -10,6 +12,8 @@ pub struct PanelSettings {
     pub broker: BrokerEndpoint,
     pub device_username: String,
     pub device_password: String,
+    pub camera_username: String,
+    pub camera_password: String,
     pub panel_address: SocketAddr,
     pub time_scale: f64,
 }
@@ -20,6 +24,10 @@ impl PanelSettings {
         let device_username = optional_env("IOT_TEST_DEVICE_A_USERNAME", DEVICE_PRINCIPAL);
         if device_username != DEVICE_PRINCIPAL {
             return Err("IOT_TEST_DEVICE_A_USERNAME must be device:A".into());
+        }
+        let camera_username = optional_env("IOT_TEST_CAMERA_A_USERNAME", CAMERA_PRINCIPAL);
+        if camera_username != CAMERA_PRINCIPAL {
+            return Err("IOT_TEST_CAMERA_A_USERNAME must be device:camera-A".into());
         }
         let panel_address =
             optional_env("IOT_PANEL_ADDRESS", DEFAULT_PANEL_ADDRESS).parse::<SocketAddr>()?;
@@ -34,6 +42,8 @@ impl PanelSettings {
             broker,
             device_username,
             device_password: required_env("IOT_TEST_DEVICE_A_PASSWORD")?,
+            camera_username,
+            camera_password: required_env("IOT_TEST_CAMERA_A_PASSWORD")?,
             panel_address,
             time_scale,
         })
@@ -41,6 +51,10 @@ impl PanelSettings {
 
     pub fn device_id(&self) -> &'static str {
         DEVICE_ID
+    }
+
+    pub fn camera_id(&self) -> &'static str {
+        CAMERA_ID
     }
 }
 

@@ -1,4 +1,5 @@
 pub mod c_runtime;
+pub mod camera_upload;
 pub mod download;
 pub mod engine;
 pub mod html;

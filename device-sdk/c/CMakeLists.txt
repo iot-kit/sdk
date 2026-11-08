@@ -28,7 +28,7 @@ target_compile_options(iot-runtime-test PRIVATE -Wall -Wextra -Werror)
 enable_testing()
 set(VECTOR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../protocol/vectors/v0.1.0")
 set(MAKER_SAMPLE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../../../maker-kit/desktop-studio/docs/spec/v9-core-decouple-raster25d/sample-raster.gcode")
+    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/gcode/sample-raster.gcode")
 add_test(NAME vectors-frame-roundtrip
          COMMAND iot-vector-runner "${VECTOR_ROOT}" roundtrip)
 add_test(NAME vectors-invalid-frames
