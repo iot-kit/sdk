@@ -1,6 +1,6 @@
 # Studio 相机定位与 Qt IoT 接入 MVP
 
-状态：待总架构审核，仅冻结一期契约与实施边界；本文件不代表 camera 已实现或真机已验证。
+状态：总架构已批准，按任务清单实施；本文件不代表 camera 已完整实现或真机已验证。
 
 ## 场景与范围
 
@@ -13,7 +13,7 @@ refresh`，不能绕过照片有效性、CAM 失效或设备状态检查。
 
 - 拍照请求、异步状态、图像资产和断线恢复；
 - 像素到设备毫米工作区的标定与照片定位有效性；
-- Qt 6/QML 宿主调用现有 `iot-app` 的最小原生接缝；
+- Qt 6/QML 宿主经 iot-kit `app-ffi` 调用现有 `iot-app` 的最小原生接缝；
 - 照片定位与既有 job 下载、装载、加工状态的一致性。
 
 不覆盖社区社交、账号体系、视频流、OCR、三维内雕、桌子装配、Flutter 应用同步交付或
@@ -24,7 +24,8 @@ ESP32。Electron 只作已验证行为参考，不是新实现结构。
 - `AppSdk` 已支持多 `DeviceHandle`、通用 `send(method, params)`、`recv/poll_all`、`close`
   及 Response/Event/Failed；业务动作继续是数据，不增加 capture/download 等专用 SDK API。
 - 底层 `Session` 有 `reconnect_tick`，但当前 `AppSdk`/`DeviceDispatchService` 门面既不驱动或
-  暴露该 tick，也不发连接状态事件；Qt adapter 不能据此假定自动重连已经发生或成功。
+  暴露该 tick，也不发连接状态事件；一期已裁决由 Qt worker 显式 close/recreate handle，
+  不扩大核心重连接口。
 - C 虚拟设备已跑通单一状态源、HTTP 下载、loopback HTTP/WebSocket、MQTT 云授权和
   `job.state`/`jog.position` 快照，但没有 camera domain、照片或标定能力。
 - classical 文档已有 camera 蓝图，完整 method 为 `device.camera.*`；当前 Router 未注册
@@ -37,8 +38,8 @@ ESP32。Electron 只作已验证行为参考，不是新实现结构。
 
 ```text
 Qt/QML
-  -> maker-sdk Qt host adapter
-  -> iot-app worker (main handle + camera handle)
+  -> maker-desktop thin Qt adapter
+  -> iot-kit app-ffi worker (main handle + camera handle)
   -> MQTT -> maker-cloud Grant -> camera endpoint
   -> presigned PUT 直传图像到对象存储
   -> camera state/captured Event 只回元数据
@@ -181,7 +182,8 @@ any active phase -> failed | cancelled
 - `device_rectified`：设备上传的图已校正，客户端直接应用齐次 3x3
   `pixel_to_workspace_mm`。
 - `client_rectification_required`：上传原图；`calibration_asset_id` 必填，宿主先按经审核的
-  标定资产校正，再应用同名矩阵。本规格不为此提前引入 OpenCV。
+  标定资产校正，再应用同名矩阵；一期后置，不引入 OpenCV。一期虚拟相机只交付
+  `device_rectified` 的版本化已标定真实样例。
 - `status` 为 `valid|stale|missing`。只有 valid 且设备、camera、workspace、配置 revision
   全匹配时才能生成依赖照片定位的 CAM；矩阵不可逆、尺寸不符或误差无依据均视为 invalid。
 - 工作区原点、轴向、边界来自设备能力/profile，不能由 Qt 画布自行猜测；跨设备打开工程
@@ -189,7 +191,8 @@ any active phase -> failed | cancelled
 
 照片还绑定 `placement_revision`，表示本次材料/工作区摆放。设备明确上报工作区变化、
 加工完成、相机/床配置变化或用户确认移动材料时，旧 revision 立即 stale。若硬件没有材料
-移动传感依据，状态必须是 unknown/stale 并要求重新拍摄，不能靠 UI 时间戳猜“仍然准确”。
+移动传感依据，新鲜照片可由用户明确确认“布局已固定”后进入本次可用状态；显式工作区、配置、
+标定变化或用户确认移动材料时立即 stale。该确认不等于自动运动检测，也不能跨摆放复用。
 
 工程保存 `{image_id, capture_id, calibration_id, placement_revision, project_revision}`；照片
 只作不参与加工的背景。新照片、标定/摆放失效或工程几何变化使旧 CAM stale。开始下发前
@@ -206,28 +209,26 @@ any active phase -> failed | cancelled
 
 ## Qt 原生接入
 
-Qt/QML 不直接操作 MQTT、Rust 对象或 protocol Frame。最小路径是 maker-sdk 的 Qt host
-adapter 包装现有 `iot-app`：
+Qt/QML 不直接操作 MQTT、Rust 对象或 protocol Frame。通用 native C ABI 由 iot-kit/sdk 的
+`app-ffi` 拥有；maker-desktop 只提供薄 Qt adapter，不归 maker-sdk，也不复用 Electron napi：
 
-1. 一个专用 native worker 线程独占 `AppSdk` 和 `MqttTransport`；main 与 camera 使用
-   两个独立 `DeviceHandle`，复用 `poll_all`。
-2. 原生边界只有通用 `connect`、`send(handle, method, params_json)`、`poll/subscribe`、
-   `close`；若架构审核决定补 reconnect/lifecycle hook，它也必须是所有 domain 共用的连接
-   生命周期能力。若 iot-kit 提供 C ABI，只映射这些通用能力和既有 `AppMessage` JSON，
-   不增加 camera/job 专用函数。
+1. 一个专用 native worker 线程独占 `app-ffi` 对象；其内部持有 `AppSdk` 和单一
+   `MqttTransport`，main 与 camera 使用两个独立 `DeviceHandle` 并轮询各自 `recv`。
+2. `app-ffi/include/iot_app.h` 只暴露通用 `connect`、
+   `send(handle, method, params_json)`、`recv`、`close` 和内存释放；不增加 camera/job 专用
+   函数。一个 app principal 只建一条 MQTT 连接，main/camera Frame 按 source 分发到 handle。
 3. worker 把 Response/Event/Failed 经有界队列和 Qt queued signal 投递到主线程；QML
    订阅的是宿主状态模型。析构时先停止订阅，再 close handle、终止 worker 并丢弃旧
    generation 的晚到消息，禁止回调已销毁 QObject。
-4. 当前门面不能通知“重连成功”。worker 只能在新建/重建 handle 的 `connect` 明确成功后，
-   或未来经审核的通用 lifecycle 事件明确 restored 后，分别发送 camera/main 的
-   `device.camera.get_status`/`device.device.get_status`；不能从 poll 静默、定时器或 MQTT
-   状态自行编造成功。连接恢复且收到权威快照前 UI 保持恢复中，不重放 capture/start 等副作用。
+4. worker 在断线后 close 旧 handle 并 recreate；只有新 `connect` 明确成功后才分别发送
+   camera/main 的 `device.camera.get_status`/`device.device.get_status`。连接恢复且收到权威
+   快照前 UI 保持恢复中，不重放 capture/start 等副作用。
 5. 请求表以 `(handle, request_id)` 匹配 Response；camera 异步状态以 capture ID 和
    runtime/seq 收敛。断线让 pending request 显式 Failed，不把本地排队当设备已受理。
 
 Qt 模块沿用已批准的 Core/GUI/QML/Quick 动态链接 LGPLv3 路线；本规格不新增 Qt 模块、
-WebEngine、Quick 3D、OpenCV 或第三方依赖。具体 C ABI 产物归属和分发方式须与 maker-sdk
-规格统一，不能复制 Electron napi bridge。
+WebEngine、Quick 3D、OpenCV 或第三方依赖。Qt adapter 负责把工程画布的 `+Y` 向下坐标
+显式转换为设备 profile 坐标；不得靠画布隐式翻转或改写标定矩阵语义。
 
 ## 与加工状态的一致性
 
@@ -239,7 +240,7 @@ WebEngine、Quick 3D、OpenCV 或第三方依赖。具体 C ABI 产物归属和�
   `job.state` 终态。
 - camera 和 main 各自有 runtime/seq 水位；不能把两个 endpoint 的 seq 混成一个全局序号。
 
-## 主要实现（审核后）
+## 实施分工
 
 - protocol/classical：新增独立 CameraDomain 和 shape tests，只注册 `device.camera.*`；不改
   Frame、Router、Domain trait。
@@ -247,9 +248,8 @@ WebEngine、Quick 3D、OpenCV 或第三方依赖。具体 C ABI 产物归属和�
   snapshot 和故障注入；不把图像字节放入 C Frame 队列。
 - cloud/maker-cloud：复用 owner-scoped 文件预签名与现有 Grant；补 camera-main 绑定、
   camera principal/provision 和必要的 capability/profile 查询，不新增第二套对象存储。
-- maker-sdk/Qt host：实现通用 iot-app native adapter、双 handle 生命周期、状态 reducer 与
-  工程/CAM 失效联动；先经架构审核决定显式重建 handle，还是为 App SDK 补通用
-  reconnect/lifecycle 能力；QML 只消费宿主模型。
+- iot-kit/app-ffi：提供正式 C header、通用 native library、单 MQTT 连接的双 handle 分发、
+  所有权/错误/线程/取消约束；maker-desktop Qt adapter 只消费该边界并维护宿主状态模型。
 
 ## 验收
 
@@ -258,8 +258,8 @@ WebEngine、Quick 3D、OpenCV 或第三方依赖。具体 C ABI 产物归属和�
 2. 图像 PUT/GET 走真实数据面，MQTT trace 无图像字节；下载内容的 size/hash 与 Event 一致。
 3. 已知虚拟样本的控制点经矩阵映射到预期毫米坐标，误差在样本声明阈值内；错误矩阵、
    stale calibration 和 placement 变化均阻止 CAM/start。
-4. 断线后通过显式重建 handle 或经审核的通用 lifecycle 确认恢复，camera/main 再分别通过
-   快照收敛；恢复中不重复拍摄、不重复启动、不展示旧 runtime。
+4. 断线后显式 close/recreate handle，camera/main 再分别通过快照收敛；恢复中不重复拍摄、
+   不重复启动、不展示旧 runtime。
 5. capture cancel/failure、上传过期、无相机、无标定都可见且不产生假照片。
 6. Qt worker 销毁后无晚到回调，主线程无阻塞 MQTT/FFI；通用 send 可同时承载 camera 和 job。
 7. 共享真实 broker/cloud + 虚拟相机验收必须标 simulated；真机相机单独按实测标定证据验收。
@@ -270,18 +270,14 @@ WebEngine、Quick 3D、OpenCV 或第三方依赖。具体 C ABI 产物归属和�
 - [ ] protocol 实现 CameraDomain 与最小 shape/vector 测试。
 - [ ] cloud/provision 补 camera principal、main-camera 绑定与 owner-scoped image 资产流程。
 - [ ] C 虚拟 camera 接入已知样本、上传 action、state/captured snapshot 和失败/取消。
-- [ ] 总架构决定 App SDK 通用 reconnect/lifecycle 接缝：由 worker 显式重建 handle，或补
-  domain 无关的 tick/连接状态；未决定前不宣称自动重连成功。
-- [ ] maker-sdk/Qt host 接入通用 iot-app worker、订阅生命周期与工程/CAM 失效规则。
+- [x] iot-kit/app-ffi 交付通用 C ABI、单连接双 handle 分发与显式 close/recreate 契约。
+- [ ] maker-desktop Qt adapter 接入 app-ffi worker、订阅生命周期、坐标转换与工程/CAM 失效规则。
 - [ ] 完成隔离协议/矩阵/生命周期检查，再由总架构安排共享云闭环；真机硬件另行验收。
 
 ## 待总架构统一
 
 - camera principal/ID 命名、main-camera 云绑定和 capability/profile 的权威来源。
 - 设备毫米坐标的 origin/axes、工作区边界、真机标定流程与允许误差。
-- `client_rectification_required` 的 calibration asset 格式和由哪一层执行校正。
+- 后续 `client_rectification_required` 的 calibration asset 格式和由哪一层执行校正。
 - camera 端如何取得/使用 presigned PUT headers，以及 ready 后 GET URL 的签发时机。
-- iot-app 通用 C ABI 由 iot-kit 还是 maker-sdk 产出、动态库签名/分发与 Qt 宿主归属。
-- `AppSdk` reconnect 由 Qt worker 显式 close/connect 重建 handle，还是由 SDK 暴露通用
-  lifecycle 驱动与 restored/failed 状态；该决定不能引入 camera/job 专用 API。
 - 相机时钟同步来源，以及没有材料移动传感器时 placement 失效的保守触发规则。

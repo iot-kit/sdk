@@ -1,0 +1,16 @@
+[package]
+name = "iot-app-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stable C ABI for the iot-kit app SDK"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+iot-app = { workspace = true, features = ["mqtt"] }
+iot-common = { workspace = true, features = ["mqtt"] }
+iot-proto-core = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }

@@ -4,6 +4,7 @@ members = [
     "common-sdk",
     "device-sdk/rust",
     "app-sdk",
+    "app-ffi",
     "device-ffi",
 ]
 
