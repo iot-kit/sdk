@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 const DEVICE_ID: &str = "A";
 const DEVICE_PRINCIPAL: &str = "device:A";
@@ -10,27 +11,29 @@ const DEFAULT_DEVICE_NAME: &str = "Cavo Virtual Device A";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelSettings {
-    pub broker: BrokerEndpoint,
-    pub device_username: String,
-    pub device_password: String,
-    pub camera_username: String,
-    pub camera_password: String,
+    pub mode: PanelMode,
     pub device_name: String,
     pub panel_address: SocketAddr,
     pub time_scale: f64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum PanelMode {
+    Preprovisioned {
+        broker: BrokerEndpoint,
+        device_username: String,
+        device_password: String,
+        camera_username: String,
+        camera_password: String,
+    },
+    Onboarding {
+        cloud_url: String,
+        identity_path: PathBuf,
+    },
+}
+
 impl PanelSettings {
     pub fn from_env() -> Result<Self, Box<dyn Error>> {
-        let broker = BrokerEndpoint::parse(&required_env("IOT_TEST_BROKER_URL")?)?;
-        let device_username = optional_env("IOT_TEST_DEVICE_A_USERNAME", DEVICE_PRINCIPAL);
-        if device_username != DEVICE_PRINCIPAL {
-            return Err("IOT_TEST_DEVICE_A_USERNAME must be device:A".into());
-        }
-        let camera_username = optional_env("IOT_TEST_CAMERA_A_USERNAME", CAMERA_PRINCIPAL);
-        if camera_username != CAMERA_PRINCIPAL {
-            return Err("IOT_TEST_CAMERA_A_USERNAME must be device:camera-A".into());
-        }
         let device_name = optional_env("IOT_PANEL_DEVICE_NAME", DEFAULT_DEVICE_NAME);
         validate_device_name(&device_name)?;
         let panel_address =
@@ -42,33 +45,88 @@ impl PanelSettings {
         if !(time_scale > 0.0 && time_scale <= 1000.0) {
             return Err("IOT_PANEL_TIME_SCALE must be in (0, 1000]".into());
         }
+        let mode = match std::env::var("IOT_PANEL_CLOUD_URL") {
+            Ok(value) if !value.trim().is_empty() => {
+                let cloud_url = validate_cloud_url(&value)?;
+                let identity_path = PathBuf::from(required_env("IOT_PANEL_IDENTITY_PATH")?);
+                if !identity_path.is_absolute() {
+                    return Err("IOT_PANEL_IDENTITY_PATH must be absolute".into());
+                }
+                PanelMode::Onboarding {
+                    cloud_url,
+                    identity_path,
+                }
+            }
+            _ => {
+                let broker = BrokerEndpoint::parse(&required_env("IOT_TEST_BROKER_URL")?)?;
+                let device_username = optional_env("IOT_TEST_DEVICE_A_USERNAME", DEVICE_PRINCIPAL);
+                if device_username != DEVICE_PRINCIPAL {
+                    return Err("IOT_TEST_DEVICE_A_USERNAME must be device:A".into());
+                }
+                let camera_username = optional_env("IOT_TEST_CAMERA_A_USERNAME", CAMERA_PRINCIPAL);
+                if camera_username != CAMERA_PRINCIPAL {
+                    return Err("IOT_TEST_CAMERA_A_USERNAME must be device:camera-A".into());
+                }
+                PanelMode::Preprovisioned {
+                    broker,
+                    device_username,
+                    device_password: required_env("IOT_TEST_DEVICE_A_PASSWORD")?,
+                    camera_username,
+                    camera_password: required_env("IOT_TEST_CAMERA_A_PASSWORD")?,
+                }
+            }
+        };
         Ok(Self {
-            broker,
-            device_username,
-            device_password: required_env("IOT_TEST_DEVICE_A_PASSWORD")?,
-            camera_username,
-            camera_password: required_env("IOT_TEST_CAMERA_A_PASSWORD")?,
+            mode,
             device_name,
             panel_address,
             time_scale,
         })
     }
+}
 
-    pub fn device_id(&self) -> &'static str {
-        DEVICE_ID
-    }
+pub fn preprovisioned_device_id() -> &'static str {
+    DEVICE_ID
+}
 
-    pub fn camera_id(&self) -> &'static str {
-        CAMERA_ID
-    }
+pub fn preprovisioned_camera_id() -> &'static str {
+    CAMERA_ID
 }
 
 fn validate_device_name(value: &str) -> Result<(), Box<dyn Error>> {
-    if value.trim().is_empty() || value.chars().count() > 80 || value.chars().any(char::is_control)
+    if value.trim().is_empty()
+        || value.chars().count() > 80
+        || value.len() > 100
+        || value.chars().any(char::is_control)
     {
-        return Err("IOT_PANEL_DEVICE_NAME must be 1-80 printable characters".into());
+        return Err(
+            "IOT_PANEL_DEVICE_NAME must be 1-80 printable characters and at most 100 UTF-8 bytes"
+                .into(),
+        );
     }
     Ok(())
+}
+
+fn validate_cloud_url(value: &str) -> Result<String, Box<dyn Error>> {
+    let normalized = value.trim().trim_end_matches('/');
+    let (authority, plaintext) = if let Some(authority) = normalized.strip_prefix("https://") {
+        (authority, false)
+    } else if let Some(authority) = normalized.strip_prefix("http://") {
+        (authority, true)
+    } else {
+        return Err("IOT_PANEL_CLOUD_URL must start with https:// or loopback http://".into());
+    };
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err("IOT_PANEL_CLOUD_URL must contain only scheme, host, and optional port".into());
+    }
+    let (host, _) = split_authority(authority, if plaintext { 80 } else { 443 })?;
+    if plaintext && !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err("plaintext IOT_PANEL_CLOUD_URL must use a loopback host".into());
+    }
+    Ok(normalized.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,5 +253,17 @@ mod tests {
         assert!(validate_device_name(" ").is_err());
         assert!(validate_device_name("line\nbreak").is_err());
         assert!(validate_device_name(&"x".repeat(81)).is_err());
+        assert!(validate_device_name(&"设备".repeat(40)).is_err());
+    }
+
+    #[test]
+    fn onboarding_url_requires_https_or_loopback_http() {
+        assert_eq!(
+            validate_cloud_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert!(validate_cloud_url("http://cloud.example").is_err());
+        assert!(validate_cloud_url("https://cloud.example/path").is_err());
+        assert!(validate_cloud_url("https://user@cloud.example").is_err());
     }
 }

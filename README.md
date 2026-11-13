@@ -28,7 +28,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 loopback HTTP/WebSocket，不再运行第二套 `VirtualIo` 状态机或内置 AppSdk。浏览器只连接
 本机 panel；设备 MQTT 仍经过真实 maker-cloud relay 与 Grant 授权路径。
 
-必需环境变量：
+预置身份模式使用：
 
 ```sh
 export IOT_TEST_BROKER_URL='mqtt://127.0.0.1:1883'
@@ -50,6 +50,19 @@ export IOT_PANEL_TIME_SCALE='5'
 身份和连接，即使由同一进程托管也不能共享认证。panel 地址必须是 loopback，`time_scale`
 只加速显式标记为 simulated 的加工与坐标。
 
+真实设备注册模式不设置上述 `IOT_TEST_*` 凭据，改为：
+
+```sh
+export IOT_PANEL_CLOUD_URL='http://127.0.0.1:8080'
+export IOT_PANEL_IDENTITY_PATH='/absolute/private/path/iot-panel-identity.json'
+```
+
+该模式由 runtime 生成并以 Unix `0600` 文件稳定保存随机 device ID 和 256-bit secret。
+浏览器不接触 secret，也不直接请求 Cloud。首次注册由本机 `POST /api/register {}` 显式触发；
+成功后 runtime 使用 Cloud 返回且已核对身份的 broker 配置连接 MQTT、打开 boot session，
+并每 15 秒以独立严格递增序号上报完整 runtime snapshot。重启复用已保存注册并只打开新
+session，不把 heartbeat 变成重复注册。
+
 启动：
 
 ```sh
@@ -70,11 +83,17 @@ curl -s http://127.0.0.1:8787/api/state
 curl -s -X POST http://127.0.0.1:8787/api/command \
   -H 'content-type: application/json' \
   -d '{"v":1,"type":"command","id":"status-1","method":"device.device.get_status","params":{}}'
+
+curl -s -X POST http://127.0.0.1:8787/api/register \
+  -H 'content-type: application/json' \
+  -d '{}'
 ```
 
-`GET /api/state` 还暴露设备显示名、`simulated=true`、`provisioning_mode=preprovisioned`、
-`claim_supported=false` 和当前真实支持的方法列表。UI 必须据此禁用尚未实现的 claim/PIN，
-不能把预置 principal 冒充首次注册，也不能把模拟回零冒充物理限位确认。
+`GET /api/state` 还暴露设备显示名、`simulated=true`、provisioning/registration/claim、
+camera MQTT capability、session/presence 和当前真实支持的方法列表。注册响应的 token/PIN/
+expiry 只投影到 loopback API 供 UI 展示，不包含长期 secret。真实 Cloud 契约没有 QR URI、
+`claim_id`、poll token 或 credential envelope，runtime 不另造这些字段。预置 principal 仍不
+冒充首次注册，模拟回零也不冒充物理限位确认。
 
 C runtime 会从预签名 URL 流式下载真实 HTTP(S) 字节，再解析受限的标准 G-code
 子集并按同一单调时钟模拟加工。完整阶段为 `empty -> downloading -> downloaded ->
@@ -107,8 +126,9 @@ drain 已接收 FIFO 后断开 channel，需重启服务。相同持久 ClientID
 
 ## 一期验收边界（截至 2026-11-13）
 
-- C CTest 亲验 `3/3`；iot-panel Rust 测试 `9/9`，其中隔离 MQTT + HTTP + WebSocket
-  闭环包含真实 localhost camera PUT、上传字节校验与 ready 状态。
+- C CTest 亲验 `3/3`；iot-panel Rust 测试 `15/15`，其中隔离 MQTT + HTTP + WebSocket
+  闭环包含真实 localhost camera PUT、上传字节校验与 ready 状态，并覆盖稳定私有身份、
+  本机注册入口和 maker-cloud registration/session/presence 精确 DTO。
 - protocol workspace 亲验 `44/44`。classical 增加 CameraDomain、home/job guard vectors、
   权威 `job.state`、运行时排序字段和 `jog.position` additive 字段；Frame、Router、
   Domain trait 未改。

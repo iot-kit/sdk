@@ -13,6 +13,8 @@ use super::engine::{CommandResult, EngineCommand};
 use super::html;
 use super::model::{runtime_message, PanelHub};
 
+pub type RegistrationHandler = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
+
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024;
@@ -45,14 +47,16 @@ pub fn serve(
     listener: TcpListener,
     commands: SyncSender<EngineCommand>,
     hub: Arc<PanelHub>,
+    registration: Option<RegistrationHandler>,
 ) -> io::Result<()> {
     for stream in listener.incoming() {
         let stream = stream?;
         let commands = commands.clone();
         let hub = Arc::clone(&hub);
+        let registration = registration.clone();
         if let Err(error) = thread::Builder::new()
             .name("iot-panel-connection".to_string())
-            .spawn(move || handle_connection(stream, commands, hub))
+            .spawn(move || handle_connection(stream, commands, hub, registration))
         {
             eprintln!("iot-panel: cannot spawn connection worker: {error}");
         }
@@ -64,6 +68,7 @@ fn handle_connection(
     mut stream: TcpStream,
     commands: SyncSender<EngineCommand>,
     hub: Arc<PanelHub>,
+    registration: Option<RegistrationHandler>,
 ) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -83,7 +88,7 @@ fn handle_connection(
             return;
         }
     };
-    if let Err(error) = route_http(&mut stream, request, commands, hub) {
+    if let Err(error) = route_http(&mut stream, request, commands, hub, registration) {
         let _ = write_error(&mut stream, error.status, &error.message);
     }
 }
@@ -236,6 +241,7 @@ fn route_http(
     request: HttpRequest,
     commands: SyncSender<EngineCommand>,
     hub: Arc<PanelHub>,
+    registration: Option<RegistrationHandler>,
 ) -> Result<(), HttpError> {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/") => write_response(
@@ -250,10 +256,28 @@ fn route_http(
             write_response(stream, 200, "application/json; charset=utf-8", &body)
         }
         ("POST", "/api/command") => {
+            require_json_content_type(&request)?;
             let command =
                 parse_ws_command(&request.body).map_err(|error| HttpError::new(400, error))?;
             let result = dispatch_command(command, &commands);
             let body = serde_json::to_vec(&result)
+                .map_err(|error| HttpError::new(500, error.to_string()))?;
+            write_response(stream, 200, "application/json; charset=utf-8", &body)
+        }
+        ("POST", "/api/register") => {
+            require_json_content_type(&request)?;
+            let params: Value = serde_json::from_slice(&request.body)
+                .map_err(|error| HttpError::new(400, format!("invalid JSON: {error}")))?;
+            if params.as_object().is_none_or(|object| !object.is_empty()) {
+                return Err(HttpError::new(
+                    400,
+                    "registration body must be an empty object",
+                ));
+            }
+            let handler = registration
+                .ok_or_else(|| HttpError::new(409, "device registration is not enabled"))?;
+            let result = handler().map_err(|error| HttpError::new(502, error))?;
+            let body = serde_json::to_vec(&json!({ "ok": result }))
                 .map_err(|error| HttpError::new(500, error.to_string()))?;
             write_response(stream, 200, "application/json; charset=utf-8", &body)
         }
@@ -288,6 +312,7 @@ fn peek_path(stream: &TcpStream) -> io::Result<Option<String>> {
 struct HttpRequest {
     method: String,
     path: String,
+    content_type: Option<String>,
     body: Vec<u8>,
 }
 
@@ -332,6 +357,7 @@ fn read_request(reader: &mut impl Read) -> Result<HttpRequest, HttpError> {
         return Err(HttpError::new(400, "invalid request line"));
     }
     let mut content_length = 0_usize;
+    let mut content_type = None::<String>;
     for line in lines {
         let (name, value) = line
             .split_once(':')
@@ -344,6 +370,12 @@ fn read_request(reader: &mut impl Read) -> Result<HttpRequest, HttpError> {
         }
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(HttpError::new(400, "Transfer-Encoding is unsupported"));
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err(HttpError::new(400, "duplicate Content-Type"));
+            }
+            content_type = Some(value.trim().to_ascii_lowercase());
         }
     }
     if content_length > MAX_BODY_BYTES {
@@ -362,7 +394,24 @@ fn read_request(reader: &mut impl Read) -> Result<HttpRequest, HttpError> {
         }
     }
     body.truncate(content_length);
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        content_type,
+        body,
+    })
+}
+
+fn require_json_content_type(request: &HttpRequest) -> Result<(), HttpError> {
+    let media_type = request
+        .content_type
+        .as_deref()
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    if media_type != Some("application/json") {
+        return Err(HttpError::new(415, "Content-Type must be application/json"));
+    }
+    Ok(())
 }
 
 fn write_response(
@@ -408,7 +457,10 @@ impl HttpError {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpStream;
+
     use super::*;
+    use crate::panel::model::PanelSnapshot;
 
     #[test]
     fn websocket_command_contract_is_strict() {
@@ -422,5 +474,45 @@ mod tests {
             br#"{"v":1,"type":"command","id":"1","method":"x","params":{},"extra":1}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn registration_endpoint_calls_only_the_local_runtime_handler() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (commands, _receiver) = super::super::engine::channel();
+        let hub = Arc::new(PanelHub::new(PanelSnapshot::onboarding(
+            "virtual-test".to_string(),
+            "Virtual Device".to_string(),
+            json!({
+                "runtime_id": "boot-test",
+                "seq": 0,
+                "camera_seq": 0,
+                "state": {}
+            }),
+        )));
+        let registration: RegistrationHandler = Arc::new(|| {
+            Ok(json!({
+                "accepted": "register",
+                "device_id": "virtual-test",
+                "registration_state": "ready"
+            }))
+        });
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection(stream, commands, hub, Some(registration));
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(
+                b"POST /api/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.contains("\"accepted\":\"register\""));
+        assert!(!response.contains("secret"));
     }
 }

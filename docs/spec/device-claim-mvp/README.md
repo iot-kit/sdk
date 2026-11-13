@@ -1,109 +1,71 @@
-# Virtual device claim seam proposal
+# Virtual device onboarding adapter
 
-Status: proposal for architecture and maker-cloud review. No endpoint in this
-document is implemented or advertised as available.
+Status: implemented against maker-cloud `9ec5ac1`. The authoritative server
+contract is `services/iot/internal/deviceclaim`; this document describes only
+the device-side adapter and does not redefine its DTOs.
 
-## Existing truth
+## Ownership
 
-- The virtual panel currently consumes pre-provisioned `device:A` and
-  `device:camera-A` credentials. It does not register or claim devices.
+- The Rust runtime host owns the stable device identity, Cloud HTTP adapter,
+  MQTT connection, boot session, and presence heartbeat. The loopback browser
+  never reads or stores the long-lived device secret.
 - The C runtime remains the only mutable job, position, camera, runtime ID, and
-  sequence source. Rust owns MQTT/HTTP adapters and loopback panel projection.
-- `POST /v1/devices` creates a cloud resource record but does not create a
-  broker principal or bind a real user. It is not a first-boot API.
-- The current panel supports status, explicit simulated home, jog start/stop,
-  job download/load/start/cancel, and camera capture/cancel/status.
+  device sequence source. Onboarding metadata does not change C sequences.
+- The browser calls the local runtime with `POST /api/register {}` and reads
+  registration, claim-code, session, and presence status through
+  `GET /api/state`. It never calls maker-cloud directly.
+- Operational control remains the frozen MQTT Frame path after claim grants
+  exist. Registration and presence do not create parallel action APIs.
 
-## Proposed ownership
+## Stable identity
 
-- maker-cloud owns claim sessions, PIN/QR issuance, expiry, real-user binding,
-  one-time credential delivery, device listing, and presence projection.
-- The virtual-device Rust host calls the claim HTTP seam and persists only the
-  minimum credential material approved by the host platform. It never moves
-  claim state into C.
-- C continues to own operational state. Claim and display metadata never alter
-  runtime/job/camera sequences.
-- The UI renders host/cloud state and sends commands. It does not create a
-  second job, position, claim, or retry state machine.
+`IOT_PANEL_IDENTITY_PATH` names an absolute private JSON file. On first use the
+runtime generates a 128-bit random `virtual-...` device ID and a 256-bit random
+device secret. On Unix the file is created as `0600`; symlinks, loose existing
+permissions, malformed JSON, and identity mismatches fail closed. Updates use
+a same-directory temporary file, `fsync`, and atomic rename.
 
-## Proposed first-boot flow
+The file stores only the device ID, name, secret, validated broker access, and
+the latest short-lived claim code. Secrets are never returned by the loopback
+API or written to logs. Deleting the file creates a new Cloud identity; there
+is no credential recovery or weak fallback.
 
-1. The device authenticates with a manufacturing/bootstrap credential that is
-   distinct from its eventual MQTT password.
-2. It creates an idempotent claim attempt using a stable `claim_attempt_id`,
-   current `boot_id`, suggested display name, simulated flag, and capabilities.
-3. Cloud returns an opaque `claim_id`, short PIN, HTTPS claim URI suitable for
-   QR encoding, expiry, poll interval, and opaque poll token. QR/PIN never
-   contains MQTT credentials.
-4. A logged-in user completes the claim with a real user JWT. Cloud atomically
-   binds ownership, provisions the main/camera principals and grants, and makes
-   the device visible in that user's list.
-5. The device polls with the opaque token until `claimed`, `expired`, or
-   `cancelled`. A claimed response may deliver credentials exactly once through
-   an encrypted/host-approved envelope; replay returns metadata, not secrets.
-6. The device establishes independent main and camera MQTT sessions, requests
-   authoritative snapshots, and only then reports operational readiness.
+## Exact Cloud flow
 
-Proposed cloud shapes for review:
+An explicit local registration sends:
 
 ```text
-POST /v1/device-claim-attempts
-GET  /v1/device-claim-attempts/{claim_id}
-POST /v1/device-claim-attempts/{claim_id}/complete
-POST /v1/device-claim-attempts/{claim_id}/cancel
-GET  /v1/me/devices
+POST /v1/device-registrations
+POST /v1/device-sessions
 ```
 
-The create request needs at least:
+The runtime validates that the returned `device_id`, broker username, publish
+topic, and subscribe topic all match its stable identity before connecting.
+The response token, eight-digit PIN, and expiry are kept for loopback display;
+there is no invented `claim_id`, poll token, or credential envelope.
 
-```json
-{
-  "claim_attempt_id": "uuid",
-  "boot_id": "boot-opaque",
-  "device_id": "hardware-or-demo-id",
-  "camera_ids": ["camera-id"],
-  "suggested_name": "Cavo Virtual Device",
-  "simulated": true,
-  "capabilities": ["status", "jog", "job", "camera_still"]
-}
+A stored broker registration resumes by opening a new boot-bound session. It
+does not register again on each heartbeat. Presence then sends the complete C
+runtime snapshot every 15 seconds with a host heartbeat sequence:
+
+```text
+POST /v1/device-presence
 ```
 
-The response state is one of `pending`, `claimed`, `expired`, or `cancelled`.
-Every response includes `claim_id`, `claim_attempt_id`, `expires_at`, and a
-monotonic claim revision. PIN and poll token are returned only where required.
+The sequence starts at one and strictly increases within the current session.
+An unauthenticated/expired session is replaced with `device-sessions`, which
+resets the heartbeat sequence. Cloud receive time remains the authority for
+`last_seen` and online/offline derivation.
 
-## Correlation and safety
+## Claim and camera boundary
 
-- `claim_attempt_id` is stable across HTTP retry; a different payload with the
-  same ID is a conflict. Expired/cancelled attempts never become claimed.
-- `boot_id` identifies one host process. Operational command IDs remain scoped
-  to the panel session and map to protocol request IDs; asynchronous state is
-  ordered only by `(runtime_id, device_seq)` or camera runtime/sequence.
-- A disconnect fails pending commands. Reconnect obtains snapshots and never
-  replays jog, home, capture, download, load, start, or cancel side effects.
-- PIN, bootstrap material, MQTT passwords, poll tokens, and presigned URLs are
-  redacted from logs, snapshots, QR diagnostics, and committed files.
-- Rate limits, PIN attempt limits, single-use completion, expiry, and claim
-  takeover rules are cloud requirements, not UI conventions.
+The exact Cloud contract lets a real JWT-authenticated app claim with either
+the token or PIN. The device does not claim itself and cannot infer the owner
+from MQTT connectivity. The Cloud contract currently provisions the main
+device principal only; the registered path therefore does not advertise a
+Cloud camera MQTT session. The pre-provisioned demo keeps its independent
+`device:camera-A` transport until Cloud defines a registered-camera identity.
 
-## Home and presence boundaries
-
-- Current MQTT keepalive is transport liveness only. Cloud needs a reviewed
-  presence source and fields such as connection generation and last-seen time;
-  database resource `status=active` must not be displayed as online.
-- The virtual runtime implements the reviewed `device.device.home {}` shape and
-  reports `unknown|homing|homed|failed` additively on authoritative position.
-  It is explicitly `simulated=true`, resets to unknown on boot, and can never
-  claim physical limit-switch confirmation or physical coordinate accuracy.
-- Real-device home execution, hardware evidence, and failure mapping remain a
-  separate device delivery contract.
-
-## Review decisions required
-
-1. Bootstrap credential issuer, storage, rotation, and revocation.
-2. Claim endpoint authentication and the real user JWT/owner mapping.
-3. One-time MQTT credential delivery and recovery after host reinstall.
-4. Whether main and camera are claimed atomically and how partial failure rolls
-   back.
-5. Presence authority: broker lifecycle events, application heartbeat, or both.
-6. Real-device home execution and physical limit-switch evidence.
+Cloud does not currently return a canonical QR URI or encoding. The runtime
+exposes the exact token/PIN/expiry to the loopback UI, so a later UI can render
+the PIN now and add a QR only when that encoding is frozen.

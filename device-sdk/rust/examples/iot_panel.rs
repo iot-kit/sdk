@@ -1,9 +1,13 @@
 //! Local WebSocket console backed by the C virtual-device runtime.
 //!
-//! Required environment:
+//! Pre-provisioned environment:
 //! - `IOT_TEST_BROKER_URL`: `mqtt://host:port` or `mqtts://host:port`
 //! - `IOT_TEST_DEVICE_A_PASSWORD`: password for `device:A`
 //! - `IOT_TEST_CAMERA_A_PASSWORD`: password for `device:camera-A`
+//!
+//! Device-registration environment (instead of the pre-provisioned values):
+//! - `IOT_PANEL_CLOUD_URL`: HTTPS or loopback HTTP maker-cloud endpoint
+//! - `IOT_PANEL_IDENTITY_PATH`: absolute path for the private device identity
 //!
 //! Optional environment:
 //! - `IOT_TEST_DEVICE_A_USERNAME`, default `device:A`
@@ -19,14 +23,22 @@ mod mqtt_broker;
 mod panel;
 
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iot_common::{MqttConfig, MqttTransport, Transport};
 use panel::c_runtime::CRuntime;
-use panel::model::{PanelHub, PanelSnapshot};
-use panel::settings::PanelSettings;
+use panel::engine::MqttActivation;
+use panel::model::{ClaimDisplay, PanelHub, PanelSnapshot};
+use panel::onboarding::{
+    DeviceIdentity, DeviceSession, OnboardedDevice, OnboardingClient, RuntimeOnboarding,
+};
+use panel::settings::{
+    preprovisioned_camera_id, preprovisioned_device_id, BrokerEndpoint, PanelMode, PanelSettings,
+};
+use serde_json::{json, Value};
 
 fn main() {
     if let Err(error) = run() {
@@ -41,69 +53,315 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let settings = PanelSettings::from_env()?;
-    let broker = settings.broker.display_url();
-    let device_id = settings.device_id().to_string();
-    let camera_id = settings.camera_id().to_string();
-    let device_name = settings.device_name.clone();
-    let runtime_id = unique_runtime_id();
-    let mut runtime = CRuntime::new(&device_id, &runtime_id, settings.time_scale)?;
-    let initial_state = runtime.snapshot()?;
-    let hub = Arc::new(PanelHub::new(PanelSnapshot::connecting(
-        broker.clone(),
-        device_id.clone(),
+    let PanelSettings {
+        mode,
         device_name,
-        initial_state,
-    )));
-
-    let mut transport = MqttTransport::new(
-        MqttConfig::device(
-            &device_id,
-            settings.broker.host.clone(),
-            settings.broker.port,
+        panel_address,
+        time_scale,
+    } = PanelSettings::from_env()?;
+    let runtime_id = unique_runtime_id();
+    let mut onboarding = None::<Arc<Mutex<RuntimeOnboarding>>>;
+    let mut active_onboarding = None::<OnboardedDevice>;
+    let mut startup_error = None::<String>;
+    let (device_id, camera_id, broker, main_transport, camera_transport, onboarding_mode) =
+        match mode {
+            PanelMode::Preprovisioned {
+                broker,
+                device_username,
+                device_password,
+                camera_username,
+                camera_password,
+            } => {
+                let device_id = preprovisioned_device_id().to_string();
+                let camera_id = preprovisioned_camera_id().to_string();
+                let broker_display = broker.display_url();
+                let mut main = MqttTransport::new(
+                    MqttConfig::device(&device_id, broker.host.clone(), broker.port)
+                        .with_credentials(device_username, device_password)
+                        .with_tls(broker.tls),
+                );
+                main.connect()?;
+                let mut camera = MqttTransport::new(
+                    MqttConfig::device(&camera_id, broker.host.clone(), broker.port)
+                        .with_credentials(camera_username, camera_password)
+                        .with_tls(broker.tls),
+                );
+                camera.connect()?;
+                (
+                    device_id,
+                    camera_id,
+                    broker_display,
+                    Some(main),
+                    Some(camera),
+                    false,
+                )
+            }
+            PanelMode::Onboarding {
+                cloud_url,
+                identity_path,
+            } => {
+                let manager = RuntimeOnboarding::new(
+                    cloud_url,
+                    identity_path,
+                    &device_name,
+                    runtime_id.clone(),
+                )?;
+                let device_id = manager.device_id().to_string();
+                let camera_id = format!("camera-{device_id}");
+                let (broker_display, transport) = match manager.resume() {
+                    Ok(Some(device)) => match connected_onboarding_transport(&device) {
+                        Ok(transport) => {
+                            let broker = device.broker.endpoint.clone();
+                            active_onboarding = Some(device);
+                            (broker, Some(transport))
+                        }
+                        Err(error) => {
+                            startup_error = Some(error);
+                            (String::new(), None)
+                        }
+                    },
+                    Ok(None) => (String::new(), None),
+                    Err(error) => {
+                        startup_error = Some(error.to_string());
+                        (String::new(), None)
+                    }
+                };
+                onboarding = Some(Arc::new(Mutex::new(manager)));
+                (device_id, camera_id, broker_display, transport, None, true)
+            }
+        };
+    let device_name = onboarding
+        .as_ref()
+        .map(|manager| lock(manager).device_name().to_string())
+        .unwrap_or(device_name);
+    let mqtt_connected = Arc::new(AtomicBool::new(main_transport.is_some()));
+    let mut runtime = CRuntime::new(&device_id, &runtime_id, time_scale)?;
+    let initial_state = runtime.snapshot()?;
+    let snapshot = if onboarding_mode {
+        PanelSnapshot::onboarding(device_id.clone(), device_name, initial_state)
+    } else {
+        PanelSnapshot::connecting(
+            broker.clone(),
+            device_id.clone(),
+            device_name,
+            initial_state,
         )
-        .with_credentials(settings.device_username, settings.device_password)
-        .with_tls(settings.broker.tls),
-    );
-    transport.connect()?;
-    let mut camera_transport = MqttTransport::new(
-        MqttConfig::device(
-            &camera_id,
-            settings.broker.host.clone(),
-            settings.broker.port,
-        )
-        .with_credentials(settings.camera_username, settings.camera_password)
-        .with_tls(settings.broker.tls),
-    );
-    camera_transport.connect()?;
-    hub.set_connected();
-    hub.log(format!(
-        "device and camera MQTT sessions connected to {broker}"
-    ));
+    };
+    let hub = Arc::new(PanelHub::new(snapshot));
+    if onboarding_mode {
+        if let Some(device) = active_onboarding.as_ref() {
+            update_onboarding_snapshot(&hub, device);
+            hub.set_connected();
+            hub.log(format!(
+                "registered device MQTT session connected to {broker}"
+            ));
+        }
+        if let Some(error) = startup_error {
+            hub.presence_error(None, error);
+        }
+    } else {
+        hub.set_connected();
+        hub.log(format!(
+            "device and camera MQTT sessions connected to {broker}"
+        ));
+    }
 
-    let listener = panel::http::bind(settings.panel_address)?;
+    let listener = panel::http::bind(panel_address)?;
     let panel_address = listener.local_addr()?;
     let (commands, command_receiver) = panel::engine::channel();
+    let (activation_sender, activation_receiver) = panel::engine::activation_channel();
+    let presence_generation = Arc::new(AtomicU64::new(0));
+    if let (Some(manager), Some(device)) = (onboarding.as_ref(), active_onboarding) {
+        let manager = lock(manager);
+        start_presence_worker(
+            manager.client(),
+            device.identity,
+            device.session,
+            manager.boot_id().to_string(),
+            Arc::clone(&hub),
+            Arc::clone(&presence_generation),
+            Arc::clone(&mqtt_connected),
+        );
+    }
+    let registration = onboarding.map(|manager| {
+        registration_handler(
+            manager,
+            activation_sender.clone(),
+            Arc::clone(&hub),
+            Arc::clone(&presence_generation),
+            Arc::clone(&mqtt_connected),
+        )
+    });
     let http_hub = Arc::clone(&hub);
     let http_thread = thread::Builder::new()
         .name("iot-panel-http-listener".to_string())
-        .spawn(move || panel::http::serve(listener, commands, http_hub))?;
+        .spawn(move || panel::http::serve(listener, commands, http_hub, registration))?;
     println!("iot-panel listening on http://{panel_address}/");
     println!("runtime_id: {runtime_id}");
-    println!("broker: {broker}");
+    if !broker.is_empty() {
+        println!("broker: {broker}");
+    }
     panel::engine::run(
-        transport,
-        Some(camera_transport),
+        main_transport,
+        camera_transport,
         runtime,
         device_id,
         camera_id,
         hub,
         command_receiver,
+        activation_receiver,
+        mqtt_connected,
     );
     match http_thread.join() {
         Ok(result) => result.map_err(Into::into),
         Err(_) => Err("HTTP server thread panicked".into()),
     }
+}
+
+fn connected_onboarding_transport(device: &OnboardedDevice) -> Result<MqttTransport, String> {
+    let broker =
+        BrokerEndpoint::parse(&device.broker.endpoint).map_err(|error| error.to_string())?;
+    let mut transport = MqttTransport::new(
+        MqttConfig::device(&device.identity.device_id, broker.host.clone(), broker.port)
+            .with_credentials(
+                device.broker.username.clone(),
+                device.identity.mqtt_password().to_string(),
+            )
+            .with_tls(broker.tls),
+    );
+    transport
+        .connect()
+        .map_err(|error| format!("registered MQTT connect failed: {error}"))?;
+    Ok(transport)
+}
+
+fn onboarding_transport(device: &OnboardedDevice) -> Result<MqttTransport, String> {
+    let broker =
+        BrokerEndpoint::parse(&device.broker.endpoint).map_err(|error| error.to_string())?;
+    Ok(MqttTransport::new(
+        MqttConfig::device(&device.identity.device_id, broker.host.clone(), broker.port)
+            .with_credentials(
+                device.broker.username.clone(),
+                device.identity.mqtt_password().to_string(),
+            )
+            .with_tls(broker.tls),
+    ))
+}
+
+fn update_onboarding_snapshot(hub: &PanelHub, device: &OnboardedDevice) {
+    hub.set_onboarded(
+        device.broker.endpoint.clone(),
+        device.claim_state,
+        device.claim.as_ref().map(|claim| ClaimDisplay {
+            state: device.claim_state.to_string(),
+            token: claim.token.clone(),
+            pin: claim.pin.clone(),
+            expires_at: claim.expires_at.clone(),
+        }),
+        device.session.session_epoch,
+    );
+}
+
+fn registration_handler(
+    manager: Arc<Mutex<RuntimeOnboarding>>,
+    activations: mpsc::SyncSender<MqttActivation>,
+    hub: Arc<PanelHub>,
+    presence_generation: Arc<AtomicU64>,
+    mqtt_connected: Arc<AtomicBool>,
+) -> panel::http::RegistrationHandler {
+    Arc::new(move || {
+        let mut manager = lock(&manager);
+        let device = manager.register().map_err(|error| error.to_string())?;
+        if !mqtt_connected.load(Ordering::SeqCst) {
+            let transport = onboarding_transport(&device)?;
+            let (reply, receiver) = mpsc::channel();
+            activations
+                .try_send(MqttActivation { transport, reply })
+                .map_err(|_| "MQTT activation is already pending".to_string())?;
+            receiver
+                .recv_timeout(Duration::from_secs(12))
+                .map_err(|_| "MQTT activation timed out".to_string())??;
+        }
+        update_onboarding_snapshot(&hub, &device);
+        hub.set_connected();
+        let client = manager.client();
+        let boot_id = manager.boot_id().to_string();
+        drop(manager);
+        start_presence_worker(
+            client,
+            device.identity.clone(),
+            device.session.clone(),
+            boot_id,
+            Arc::clone(&hub),
+            Arc::clone(&presence_generation),
+            Arc::clone(&mqtt_connected),
+        );
+        Ok(json!({
+            "accepted": "register",
+            "device_id": device.identity.device_id,
+            "registration_state": "ready",
+            "claim_state": device.claim_state,
+            "claim": device.claim.map(|claim| json!({
+                "token": claim.token,
+                "pin": claim.pin,
+                "expires_at": claim.expires_at,
+            })),
+        }))
+    })
+}
+
+fn start_presence_worker(
+    client: OnboardingClient,
+    identity: DeviceIdentity,
+    mut session: DeviceSession,
+    boot_id: String,
+    hub: Arc<PanelHub>,
+    generation_counter: Arc<AtomicU64>,
+    mqtt_connected: Arc<AtomicBool>,
+) {
+    let generation = generation_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    thread::spawn(move || {
+        let mut seq = 0_i64;
+        loop {
+            if generation_counter.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if !mqtt_connected.load(Ordering::SeqCst) {
+                hub.presence_error(
+                    Some(session.session_epoch),
+                    "MQTT transport is disconnected",
+                );
+                thread::sleep(Duration::from_secs(15));
+                continue;
+            }
+            seq = seq.saturating_add(1);
+            let state: Value = hub.snapshot().runtime;
+            match client.report_presence(&identity, &session, &boot_id, seq, &state) {
+                Ok(result) => hub.presence_ok(result.session_epoch, result.seq, result.last_seen),
+                Err(error) if error.is_unauthenticated() => {
+                    match client.open_session(&identity, &boot_id) {
+                        Ok(new_session) => {
+                            session = new_session;
+                            seq = 0;
+                            continue;
+                        }
+                        Err(session_error) => hub
+                            .presence_error(Some(session.session_epoch), session_error.to_string()),
+                    }
+                }
+                Err(error) => {
+                    hub.presence_error(Some(session.session_epoch), error.to_string());
+                }
+            }
+            thread::sleep(Duration::from_secs(15));
+        }
+    });
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn unique_runtime_id() -> String {
@@ -155,20 +413,24 @@ mod integration_tests {
         let listener = panel::http::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let panel_address = listener.local_addr().unwrap();
         let (commands, command_receiver) = panel::engine::channel();
+        let (_activation_sender, activation_receiver) = panel::engine::activation_channel();
+        let mqtt_connected = Arc::new(AtomicBool::new(true));
         let engine_hub = Arc::clone(&hub);
         thread::spawn(move || {
             panel::engine::run(
-                device_transport,
+                Some(device_transport),
                 None,
                 runtime,
                 "A".to_string(),
                 "camera-A".to_string(),
                 engine_hub,
                 command_receiver,
+                activation_receiver,
+                mqtt_connected,
             )
         });
         let http_hub = Arc::clone(&hub);
-        thread::spawn(move || panel::http::serve(listener, commands, http_hub).unwrap());
+        thread::spawn(move || panel::http::serve(listener, commands, http_hub, None).unwrap());
 
         let mut app = AppSdk::new(Addr::new("client", "A"));
         let handle = app

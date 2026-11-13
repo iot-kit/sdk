@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +31,11 @@ pub struct EngineCommand {
     pub method: String,
     pub params: Value,
     pub reply: Sender<CommandResult>,
+}
+
+pub struct MqttActivation {
+    pub transport: MqttTransport,
+    pub reply: Sender<Result<(), String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -93,14 +99,21 @@ pub fn channel() -> (SyncSender<EngineCommand>, Receiver<EngineCommand>) {
     mpsc::sync_channel(COMMAND_QUEUE_CAPACITY)
 }
 
+pub fn activation_channel() -> (SyncSender<MqttActivation>, Receiver<MqttActivation>) {
+    mpsc::sync_channel(1)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
-    mut main_transport: MqttTransport,
+    mut main_transport: Option<MqttTransport>,
     mut camera_transport: Option<MqttTransport>,
     mut runtime: CRuntime,
     device_id: String,
     camera_id: String,
     hub: Arc<PanelHub>,
     commands: Receiver<EngineCommand>,
+    activations: Receiver<MqttActivation>,
+    mqtt_connected: Arc<AtomicBool>,
 ) {
     let (download_sender, download_receiver) = mpsc::sync_channel(DOWNLOAD_QUEUE_CAPACITY);
     let (upload_sender, upload_receiver) = mpsc::sync_channel(CAMERA_UPLOAD_QUEUE_CAPACITY);
@@ -119,6 +132,20 @@ pub fn run(
     }
 
     loop {
+        while let Ok(activation) = activations.try_recv() {
+            let mut transport = activation.transport;
+            let result = transport
+                .connect()
+                .map_err(|error| format!("main MQTT connect failed: {error}"));
+            if result.is_ok() {
+                if let Some(current) = main_transport.as_mut() {
+                    let _ = current.close();
+                }
+                main_transport = Some(transport);
+                mqtt_connected.store(true, Ordering::SeqCst);
+            }
+            let _ = activation.reply.send(result);
+        }
         match commands.recv_timeout(LOOP_INTERVAL) {
             Ok(command) => {
                 let result = execute_command(
@@ -149,6 +176,7 @@ pub fn run(
             &hub,
             &mut published,
         ) {
+            mqtt_connected.store(false, Ordering::SeqCst);
             hub.error(error);
         }
         if let Err(error) = handle_host_actions(
@@ -214,7 +242,10 @@ pub fn run(
         }
     }
 
-    let _ = main_transport.close();
+    if let Some(transport) = main_transport.as_mut() {
+        let _ = transport.close();
+    }
+    mqtt_connected.store(false, Ordering::SeqCst);
     if let Some(transport) = camera_transport.as_mut() {
         let _ = transport.close();
     }
@@ -223,7 +254,7 @@ pub fn run(
 #[allow(clippy::too_many_arguments)]
 fn execute_command(
     runtime: &mut CRuntime,
-    main_transport: &mut MqttTransport,
+    main_transport: &mut Option<MqttTransport>,
     camera_transport: &mut Option<MqttTransport>,
     device_id: &str,
     camera_id: &str,
@@ -280,7 +311,7 @@ fn execute_command(
 }
 
 fn receive_mqtt(
-    main_transport: &mut MqttTransport,
+    main_transport: &mut Option<MqttTransport>,
     camera_transport: &mut Option<MqttTransport>,
     runtime: &mut CRuntime,
     device_id: &str,
@@ -289,9 +320,12 @@ fn receive_mqtt(
     published: &mut SnapshotCursor,
 ) -> Result<(), String> {
     loop {
-        let frame = main_transport
-            .try_recv_frame()
-            .map_err(|error| format!("main MQTT receive failed: {error}"))?;
+        let frame = match main_transport.as_mut() {
+            Some(transport) => transport
+                .try_recv_frame()
+                .map_err(|error| format!("main MQTT receive failed: {error}"))?,
+            None => None,
+        };
         let Some(frame) = frame else {
             break;
         };
@@ -338,7 +372,7 @@ fn receive_mqtt(
 #[allow(clippy::too_many_arguments)]
 fn handle_host_actions(
     runtime: &mut CRuntime,
-    main_transport: &mut MqttTransport,
+    main_transport: &mut Option<MqttTransport>,
     camera_transport: &mut Option<MqttTransport>,
     device_id: &str,
     camera_id: &str,
@@ -405,7 +439,7 @@ fn handle_host_actions(
 #[allow(clippy::too_many_arguments)]
 fn handle_download_event(
     runtime: &mut CRuntime,
-    main_transport: &mut MqttTransport,
+    main_transport: &mut Option<MqttTransport>,
     camera_transport: &mut Option<MqttTransport>,
     device_id: &str,
     camera_id: &str,
@@ -453,7 +487,7 @@ fn handle_download_event(
 #[allow(clippy::too_many_arguments)]
 fn handle_camera_upload_event(
     runtime: &mut CRuntime,
-    main_transport: &mut MqttTransport,
+    main_transport: &mut Option<MqttTransport>,
     camera_transport: &mut Option<MqttTransport>,
     device_id: &str,
     camera_id: &str,
@@ -489,7 +523,7 @@ fn handle_camera_upload_event(
 #[allow(clippy::too_many_arguments)]
 fn flush_committed(
     runtime: &mut CRuntime,
-    main_transport: &mut MqttTransport,
+    main_transport: &mut Option<MqttTransport>,
     camera_transport: &mut Option<MqttTransport>,
     device_id: &str,
     camera_id: &str,
@@ -517,7 +551,7 @@ fn flush_committed(
 
 fn route_outputs(
     runtime: &mut CRuntime,
-    main_transport: &mut MqttTransport,
+    main_transport: &mut Option<MqttTransport>,
     camera_transport: &mut Option<MqttTransport>,
     device_id: &str,
     camera_id: &str,
@@ -533,6 +567,8 @@ fn route_outputs(
         }
         if frame.source.id == device_id {
             main_transport
+                .as_mut()
+                .ok_or_else(|| "main MQTT transport is unavailable".to_string())?
                 .send_frame(frame)
                 .map_err(|error| format!("main MQTT send failed: {error}"))?;
         } else if frame.source.id == camera_id {

@@ -1,0 +1,859 @@
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
+
+const IDENTITY_VERSION: u8 = 1;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RESPONSE_BYTES: u64 = 128 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerAccess {
+    pub endpoint: String,
+    pub username: String,
+    pub publish_topic: String,
+    pub subscribe_topic: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimCode {
+    pub token: String,
+    pub pin: String,
+    pub expires_at: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRegistration {
+    broker: BrokerAccess,
+    claim: Option<ClaimCode>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceIdentity {
+    version: u8,
+    pub device_id: String,
+    pub device_name: String,
+    device_secret: String,
+    registration: Option<StoredRegistration>,
+}
+
+impl DeviceIdentity {
+    pub(crate) fn mqtt_password(&self) -> &str {
+        &self.device_secret
+    }
+}
+
+impl fmt::Debug for DeviceIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeviceIdentity")
+            .field("version", &self.version)
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("device_secret", &"[REDACTED]")
+            .field("registered", &self.registration.is_some())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterResult {
+    device_id: String,
+    device_name: String,
+    provisioning_state: String,
+    broker: BrokerAccess,
+    claim: ClaimCode,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSession {
+    pub device_id: String,
+    pub session_id: String,
+    pub session_token: String,
+    pub session_epoch: i64,
+    pub expires_at: String,
+}
+
+impl fmt::Debug for DeviceSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeviceSession")
+            .field("device_id", &self.device_id)
+            .field("session_id", &self.session_id)
+            .field("session_token", &"[REDACTED]")
+            .field("session_epoch", &self.session_epoch)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresenceResult {
+    pub accepted: bool,
+    pub session_epoch: i64,
+    pub seq: i64,
+    pub last_seen: String,
+}
+
+#[derive(Clone)]
+pub struct OnboardedDevice {
+    pub identity: DeviceIdentity,
+    pub broker: BrokerAccess,
+    pub claim: Option<ClaimCode>,
+    pub claim_state: &'static str,
+    pub session: DeviceSession,
+}
+
+pub struct RuntimeOnboarding {
+    client: OnboardingClient,
+    identity_path: PathBuf,
+    identity: DeviceIdentity,
+    boot_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OnboardingClient {
+    base_url: String,
+    agent: ureq::Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnboardingError {
+    Api { status: u16, code: String },
+    Message(String),
+}
+
+impl OnboardingError {
+    pub fn is_unauthenticated(&self) -> bool {
+        matches!(self, Self::Api { status: 401, .. })
+    }
+
+    fn is_forbidden(&self) -> bool {
+        matches!(self, Self::Api { status: 403, .. })
+    }
+}
+
+impl fmt::Display for OnboardingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Api { status, code } => {
+                write!(formatter, "onboarding API returned HTTP {status} ({code})")
+            }
+            Self::Message(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for OnboardingError {}
+
+impl OnboardingClient {
+    pub fn new(base_url: String) -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(HTTP_TIMEOUT))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            base_url,
+            agent: config.into(),
+        }
+    }
+
+    pub fn open_session(
+        &self,
+        identity: &DeviceIdentity,
+        boot_id: &str,
+    ) -> Result<DeviceSession, OnboardingError> {
+        let result: DeviceSession = self.post(
+            "/v1/device-sessions",
+            &serde_json::json!({
+                "device_id": identity.device_id,
+                "device_secret": identity.device_secret,
+                "boot_id": boot_id,
+            }),
+        )?;
+        if result.device_id != identity.device_id
+            || result.session_id.trim().is_empty()
+            || result.session_token.trim().is_empty()
+            || result.session_epoch <= 0
+            || result.expires_at.trim().is_empty()
+        {
+            return Err(OnboardingError::Message(
+                "onboarding API returned an invalid device session".to_string(),
+            ));
+        }
+        Ok(result)
+    }
+
+    pub fn report_presence(
+        &self,
+        identity: &DeviceIdentity,
+        session: &DeviceSession,
+        boot_id: &str,
+        seq: i64,
+        state: &Value,
+    ) -> Result<PresenceResult, OnboardingError> {
+        if seq <= 0 || !state.is_object() {
+            return Err(OnboardingError::Message(
+                "presence requires a positive sequence and object state".to_string(),
+            ));
+        }
+        let result: PresenceResult = self.post(
+            "/v1/device-presence",
+            &serde_json::json!({
+                "device_id": identity.device_id,
+                "session_id": session.session_id,
+                "session_token": session.session_token,
+                "boot_id": boot_id,
+                "seq": seq,
+                "state": state,
+            }),
+        )?;
+        if !result.accepted || result.session_epoch != session.session_epoch || result.seq != seq {
+            return Err(OnboardingError::Message(
+                "onboarding API returned an inconsistent presence acknowledgement".to_string(),
+            ));
+        }
+        Ok(result)
+    }
+
+    fn register(&self, identity: &DeviceIdentity) -> Result<RegisterResult, OnboardingError> {
+        self.post(
+            "/v1/device-registrations",
+            &serde_json::json!({
+                "device_id": identity.device_id,
+                "device_name": identity.device_name,
+                "device_secret": identity.device_secret,
+            }),
+        )
+    }
+
+    fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T, OnboardingError> {
+        let url = format!("{}{}", self.base_url, path);
+        let encoded = serde_json::to_vec(body).map_err(|_| {
+            OnboardingError::Message("cannot encode onboarding API request".to_string())
+        })?;
+        let mut response = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send(&encoded)
+            .map_err(|error| match error {
+                ureq::Error::Timeout(_) => {
+                    OnboardingError::Message("onboarding API request timed out".to_string())
+                }
+                _ => OnboardingError::Message("onboarding API transport failed".to_string()),
+            })?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            #[derive(Deserialize)]
+            struct ApiError {
+                code: String,
+            }
+            let code = response
+                .body_mut()
+                .with_config()
+                .limit(MAX_RESPONSE_BYTES)
+                .read_to_vec()
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ApiError>(&bytes).ok())
+                .map(|error| error.code)
+                .unwrap_or_else(|| "invalid_error_response".to_string());
+            return Err(OnboardingError::Api { status, code });
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_vec()
+            .map_err(|_| {
+                OnboardingError::Message("onboarding API returned invalid JSON".to_string())
+            })?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            OnboardingError::Message("onboarding API returned invalid JSON".to_string())
+        })
+    }
+}
+
+impl RuntimeOnboarding {
+    pub fn new(
+        base_url: String,
+        identity_path: PathBuf,
+        requested_name: &str,
+        boot_id: String,
+    ) -> Result<Self, OnboardingError> {
+        let identity = DeviceIdentity::load_or_create(&identity_path, requested_name)?;
+        Ok(Self {
+            client: OnboardingClient::new(base_url),
+            identity_path,
+            identity,
+            boot_id,
+        })
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.identity.device_id
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.identity.device_name
+    }
+
+    pub fn resume(&self) -> Result<Option<OnboardedDevice>, OnboardingError> {
+        let Some(registration) = self.identity.registration.as_ref() else {
+            return Ok(None);
+        };
+        validate_broker(&self.identity.device_id, &registration.broker)?;
+        let session = self.client.open_session(&self.identity, &self.boot_id)?;
+        Ok(Some(OnboardedDevice {
+            identity: self.identity.clone(),
+            broker: registration.broker.clone(),
+            claim: registration.claim.clone(),
+            claim_state: if registration.claim.is_some() {
+                "unclaimed"
+            } else {
+                "ready"
+            },
+            session,
+        }))
+    }
+
+    pub fn register(&mut self) -> Result<OnboardedDevice, OnboardingError> {
+        let (broker, claim, claim_state) = match self.client.register(&self.identity) {
+            Ok(result) => {
+                validate_registration(&self.identity, &result)?;
+                self.identity.registration = Some(StoredRegistration {
+                    broker: result.broker.clone(),
+                    claim: Some(result.claim.clone()),
+                });
+                self.identity.save(&self.identity_path)?;
+                (result.broker, Some(result.claim), "unclaimed")
+            }
+            Err(error) if error.is_forbidden() => {
+                let registration = self.identity.registration.as_mut().ok_or_else(|| {
+                    OnboardingError::Message(
+                        "cloud reports an existing owner but no local broker registration is stored"
+                            .to_string(),
+                    )
+                })?;
+                registration.claim = None;
+                let broker = registration.broker.clone();
+                self.identity.save(&self.identity_path)?;
+                (broker, None, "ready")
+            }
+            Err(error) => return Err(error),
+        };
+        validate_broker(&self.identity.device_id, &broker)?;
+        let session = self.client.open_session(&self.identity, &self.boot_id)?;
+        Ok(OnboardedDevice {
+            identity: self.identity.clone(),
+            broker,
+            claim,
+            claim_state,
+            session,
+        })
+    }
+
+    pub fn client(&self) -> OnboardingClient {
+        self.client.clone()
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+}
+
+impl DeviceIdentity {
+    fn load_or_create(path: &Path, requested_name: &str) -> Result<Self, OnboardingError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(OnboardingError::Message(
+                        "device identity path must be a regular file".to_string(),
+                    ));
+                }
+                ensure_private_permissions(&metadata)?;
+                let mut bytes = Vec::new();
+                File::open(path)
+                    .and_then(|mut file| file.read_to_end(&mut bytes))
+                    .map_err(|_| {
+                        OnboardingError::Message("cannot read the device identity file".to_string())
+                    })?;
+                let identity: Self = serde_json::from_slice(&bytes).map_err(|_| {
+                    OnboardingError::Message(
+                        "device identity file contains invalid JSON".to_string(),
+                    )
+                })?;
+                identity.validate()?;
+                Ok(identity)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let identity = Self::generate(requested_name)?;
+                identity.save_new(path)?;
+                Ok(identity)
+            }
+            Err(_) => Err(OnboardingError::Message(
+                "cannot inspect the device identity path".to_string(),
+            )),
+        }
+    }
+
+    fn generate(device_name: &str) -> Result<Self, OnboardingError> {
+        let mut id_bytes = [0_u8; 16];
+        let mut secret_bytes = [0_u8; 32];
+        getrandom::fill(&mut id_bytes).map_err(|_| {
+            OnboardingError::Message("secure random identity generation failed".to_string())
+        })?;
+        getrandom::fill(&mut secret_bytes).map_err(|_| {
+            OnboardingError::Message("secure random secret generation failed".to_string())
+        })?;
+        let identity = Self {
+            version: IDENTITY_VERSION,
+            device_id: format!("virtual-{}", hex(&id_bytes)),
+            device_name: device_name.trim().to_string(),
+            device_secret: hex(&secret_bytes),
+            registration: None,
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+
+    fn save_new(&self, path: &Path) -> Result<(), OnboardingError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|_| {
+                OnboardingError::Message("cannot create the device identity directory".to_string())
+            })?;
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| {
+            OnboardingError::Message("cannot encode the device identity".to_string())
+        })?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        set_private_create_mode(&mut options);
+        let mut file = options.open(path).map_err(|_| {
+            OnboardingError::Message("cannot create the device identity file".to_string())
+        })?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| OnboardingError::Message("cannot persist the device identity".to_string()))
+    }
+
+    fn save(&self, path: &Path) -> Result<(), OnboardingError> {
+        self.validate()?;
+        let parent = path.parent().ok_or_else(|| {
+            OnboardingError::Message("device identity path has no parent".to_string())
+        })?;
+        let temp = temporary_path(path)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| {
+            OnboardingError::Message("cannot encode the device identity".to_string())
+        })?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        set_private_create_mode(&mut options);
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = options.open(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temp, path)?;
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp);
+            return Err(OnboardingError::Message(
+                "cannot update the device identity file".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), OnboardingError> {
+        if self.version != IDENTITY_VERSION
+            || !valid_id(&self.device_id)
+            || self.device_name.trim().is_empty()
+            || self.device_name.len() > 100
+            || self.device_name.chars().any(char::is_control)
+            || self.device_secret.len() != 64
+            || !self
+                .device_secret
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(OnboardingError::Message(
+                "device identity file failed validation".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_registration(
+    identity: &DeviceIdentity,
+    result: &RegisterResult,
+) -> Result<(), OnboardingError> {
+    if result.device_id != identity.device_id
+        || result.device_name != identity.device_name
+        || result.provisioning_state != "ready"
+        || result.claim.token.trim().is_empty()
+        || result.claim.pin.len() != 8
+        || !result.claim.pin.bytes().all(|byte| byte.is_ascii_digit())
+        || result.claim.expires_at.trim().is_empty()
+    {
+        return Err(OnboardingError::Message(
+            "onboarding API returned an invalid registration".to_string(),
+        ));
+    }
+    validate_broker(&identity.device_id, &result.broker)
+}
+
+fn validate_broker(device_id: &str, broker: &BrokerAccess) -> Result<(), OnboardingError> {
+    if broker.username != format!("device:{device_id}")
+        || broker.publish_topic != format!("iot/{device_id}/up")
+        || broker.subscribe_topic != format!("iot/{device_id}/down")
+    {
+        return Err(OnboardingError::Message(
+            "onboarding API returned broker access for a different identity".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+}
+
+fn temporary_path(path: &Path) -> Result<PathBuf, OnboardingError> {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| {
+            OnboardingError::Message("device identity path has an invalid file name".to_string())
+        })?;
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(|_| {
+        OnboardingError::Message("secure temporary name generation failed".to_string())
+    })?;
+    Ok(path.with_file_name(format!(".{file_name}.{}.tmp", hex(&random))))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+#[cfg(unix)]
+fn set_private_create_mode(options: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+}
+
+#[cfg(not(unix))]
+fn set_private_create_mode(_options: &mut OpenOptions) {}
+
+#[cfg(unix)]
+fn ensure_private_permissions(metadata: &fs::Metadata) -> Result<(), OnboardingError> {
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(OnboardingError::Message(
+            "device identity file permissions must be 0600".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_permissions(_metadata: &fs::Metadata) -> Result<(), OnboardingError> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    fn temp_identity_path() -> PathBuf {
+        let mut random = [0_u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        std::env::temp_dir()
+            .join(format!("iot-panel-identity-test-{}", hex(&random)))
+            .join("identity.json")
+    }
+
+    #[test]
+    fn identity_is_stable_private_and_contains_a_256_bit_secret() {
+        let path = temp_identity_path();
+        let first = DeviceIdentity::load_or_create(&path, "Virtual Device").unwrap();
+        let second = DeviceIdentity::load_or_create(&path, "Ignored Rename").unwrap();
+        assert_eq!(first, second);
+        assert!(first.device_id.starts_with("virtual-"));
+        assert_eq!(first.device_secret.len(), 64);
+        assert!(first.registration.is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn broker_access_must_match_the_registered_device() {
+        let valid = BrokerAccess {
+            endpoint: "mqtt://127.0.0.1:1883".to_string(),
+            username: "device:virtual-a".to_string(),
+            publish_topic: "iot/virtual-a/up".to_string(),
+            subscribe_topic: "iot/virtual-a/down".to_string(),
+        };
+        assert!(validate_broker("virtual-a", &valid).is_ok());
+        let mut wrong = valid;
+        wrong.publish_topic = "iot/other/up".to_string();
+        assert!(validate_broker("virtual-a", &wrong).is_err());
+    }
+
+    #[test]
+    fn cloud_adapter_uses_the_delivered_registration_session_and_presence_dtos() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            for response in [
+                serde_json::json!({
+                    "device_id": "virtual-contract-test",
+                    "device_name": "Virtual Device",
+                    "provisioning_state": "ready",
+                    "broker": {
+                        "endpoint": "mqtt://127.0.0.1:1883",
+                        "username": "device:virtual-contract-test",
+                        "publish_topic": "iot/virtual-contract-test/up",
+                        "subscribe_topic": "iot/virtual-contract-test/down"
+                    },
+                    "claim": {
+                        "token": "claim-token",
+                        "pin": "12345678",
+                        "expires_at": "2026-11-13T12:10:00Z"
+                    }
+                }),
+                serde_json::json!({
+                    "device_id": "virtual-contract-test",
+                    "session_id": "session-id",
+                    "session_token": "session-token",
+                    "session_epoch": 3,
+                    "expires_at": "2026-11-14T12:00:00Z"
+                }),
+                serde_json::json!({
+                    "accepted": true,
+                    "session_epoch": 3,
+                    "seq": 1,
+                    "last_seen": "2026-11-13T12:00:01Z"
+                }),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_json_request(&mut stream);
+                sender.send((path, body)).unwrap();
+                let bytes = serde_json::to_vec(&response).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                )
+                .unwrap();
+                stream.write_all(&bytes).unwrap();
+            }
+        });
+
+        let identity = DeviceIdentity {
+            version: IDENTITY_VERSION,
+            device_id: "virtual-contract-test".to_string(),
+            device_name: "Virtual Device".to_string(),
+            device_secret: "ab".repeat(32),
+            registration: None,
+        };
+        let client = OnboardingClient::new(format!("http://{address}"));
+        let registered = client.register(&identity).unwrap();
+        validate_registration(&identity, &registered).unwrap();
+        let session = client
+            .open_session(&identity, "boot-contract-test")
+            .unwrap();
+        let presence = client
+            .report_presence(
+                &identity,
+                &session,
+                "boot-contract-test",
+                1,
+                &serde_json::json!({ "runtime_id": "boot-contract-test", "seq": 0 }),
+            )
+            .unwrap();
+        assert_eq!(presence.last_seen, "2026-11-13T12:00:01Z");
+
+        let (path, register) = receiver.recv().unwrap();
+        assert_eq!(path, "/v1/device-registrations");
+        assert_eq!(register["device_id"], "virtual-contract-test");
+        assert_eq!(register["device_name"], "Virtual Device");
+        assert_eq!(register["device_secret"], "ab".repeat(32));
+        assert!(register.get("owner").is_none());
+        let (path, session_request) = receiver.recv().unwrap();
+        assert_eq!(path, "/v1/device-sessions");
+        assert_eq!(session_request["boot_id"], "boot-contract-test");
+        let (path, presence_request) = receiver.recv().unwrap();
+        assert_eq!(path, "/v1/device-presence");
+        assert_eq!(presence_request["session_id"], "session-id");
+        assert_eq!(presence_request["session_token"], "session-token");
+        assert_eq!(presence_request["seq"], 1);
+        assert_eq!(
+            presence_request["state"]["runtime_id"],
+            "boot-contract-test"
+        );
+    }
+
+    #[test]
+    fn stored_registration_resumes_with_a_session_without_registering_again() {
+        let path = temp_identity_path();
+        let first_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_address = first_listener.local_addr().unwrap();
+        let first_server = thread::spawn(move || {
+            let (mut stream, _) = first_listener.accept().unwrap();
+            let (request_path, request) = read_json_request(&mut stream);
+            assert_eq!(request_path, "/v1/device-registrations");
+            let device_id = request["device_id"].as_str().unwrap();
+            write_json_response(
+                &mut stream,
+                &serde_json::json!({
+                    "device_id": device_id,
+                    "device_name": request["device_name"],
+                    "provisioning_state": "ready",
+                    "broker": {
+                        "endpoint": "mqtt://127.0.0.1:1883",
+                        "username": format!("device:{device_id}"),
+                        "publish_topic": format!("iot/{device_id}/up"),
+                        "subscribe_topic": format!("iot/{device_id}/down")
+                    },
+                    "claim": {
+                        "token": "claim-token",
+                        "pin": "12345678",
+                        "expires_at": "2026-11-13T12:10:00Z"
+                    }
+                }),
+            );
+            let (mut stream, _) = first_listener.accept().unwrap();
+            let (session_path, session) = read_json_request(&mut stream);
+            assert_eq!(session_path, "/v1/device-sessions");
+            write_json_response(
+                &mut stream,
+                &serde_json::json!({
+                    "device_id": session["device_id"],
+                    "session_id": "session-1",
+                    "session_token": "token-1",
+                    "session_epoch": 1,
+                    "expires_at": "2026-11-14T12:00:00Z"
+                }),
+            );
+        });
+        let mut first = RuntimeOnboarding::new(
+            format!("http://{first_address}"),
+            path.clone(),
+            "Virtual Device",
+            "boot-1".to_string(),
+        )
+        .unwrap();
+        first.register().unwrap();
+        first_server.join().unwrap();
+
+        let resume_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let resume_address = resume_listener.local_addr().unwrap();
+        let resume_server = thread::spawn(move || {
+            let (mut stream, _) = resume_listener.accept().unwrap();
+            let (request_path, request) = read_json_request(&mut stream);
+            assert_eq!(request_path, "/v1/device-sessions");
+            write_json_response(
+                &mut stream,
+                &serde_json::json!({
+                    "device_id": request["device_id"],
+                    "session_id": "session-2",
+                    "session_token": "token-2",
+                    "session_epoch": 2,
+                    "expires_at": "2026-11-14T13:00:00Z"
+                }),
+            );
+        });
+        let resumed = RuntimeOnboarding::new(
+            format!("http://{resume_address}"),
+            path.clone(),
+            "Ignored Rename",
+            "boot-2".to_string(),
+        )
+        .unwrap()
+        .resume()
+        .unwrap()
+        .unwrap();
+        assert_eq!(resumed.session.session_epoch, 2);
+        assert_eq!(resumed.claim_state, "unclaimed");
+        resume_server.join().unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    fn read_json_request(stream: &mut std::net::TcpStream) -> (String, Value) {
+        let mut bytes = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !bytes.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            bytes.push(byte[0]);
+        }
+        let headers = String::from_utf8(bytes).unwrap();
+        let path = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap()
+            .to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        let mut body = vec![0_u8; content_length];
+        stream.read_exact(&mut body).unwrap();
+        (path, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn write_json_response(stream: &mut std::net::TcpStream, value: &Value) {
+        let bytes = serde_json::to_vec(value).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        )
+        .unwrap();
+        stream.write_all(&bytes).unwrap();
+    }
+}

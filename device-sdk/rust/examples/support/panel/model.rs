@@ -22,12 +22,36 @@ pub struct PanelSnapshot {
     pub device_id: String,
     pub device_name: String,
     pub simulated: bool,
-    pub provisioning_mode: &'static str,
+    pub camera_mqtt_supported: bool,
+    pub provisioning_mode: String,
+    pub registration_state: String,
     pub claim_supported: bool,
+    pub claim_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim: Option<ClaimDisplay>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<PresenceDisplay>,
     pub supported_methods: Vec<&'static str>,
     pub runtime: Value,
     pub last_error: Option<String>,
     pub recent_events: Vec<LogEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClaimDisplay {
+    pub state: String,
+    pub token: String,
+    pub pin: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PresenceDisplay {
+    pub state: String,
+    pub session_epoch: Option<i64>,
+    pub seq: i64,
+    pub last_seen: Option<String>,
+    pub error: Option<String>,
 }
 
 impl PanelSnapshot {
@@ -43,8 +67,40 @@ impl PanelSnapshot {
             device_id,
             device_name,
             simulated: true,
-            provisioning_mode: "preprovisioned",
+            camera_mqtt_supported: true,
+            provisioning_mode: "preprovisioned".to_string(),
+            registration_state: "ready".to_string(),
             claim_supported: false,
+            claim_state: "unsupported".to_string(),
+            claim: None,
+            presence: None,
+            supported_methods: supported_methods(),
+            runtime,
+            last_error: None,
+            recent_events: Vec::new(),
+        }
+    }
+
+    pub fn onboarding(device_id: String, device_name: String, runtime: Value) -> Self {
+        Self {
+            connection_status: "awaiting_registration".to_string(),
+            broker: String::new(),
+            device_id,
+            device_name,
+            simulated: true,
+            camera_mqtt_supported: false,
+            provisioning_mode: "device_registration".to_string(),
+            registration_state: "unregistered".to_string(),
+            claim_supported: true,
+            claim_state: "unclaimed".to_string(),
+            claim: None,
+            presence: Some(PresenceDisplay {
+                state: "offline".to_string(),
+                session_epoch: None,
+                seq: 0,
+                last_seen: None,
+                error: None,
+            }),
             supported_methods: supported_methods(),
             runtime,
             last_error: None,
@@ -103,6 +159,59 @@ impl PanelHub {
         let mut inner = lock(&self.inner);
         inner.snapshot.connection_status = "connected".to_string();
         inner.snapshot.last_error = None;
+    }
+
+    pub fn set_onboarded(
+        &self,
+        broker: String,
+        claim_state: &str,
+        claim: Option<ClaimDisplay>,
+        session_epoch: i64,
+    ) {
+        let mut inner = lock(&self.inner);
+        inner.snapshot.broker = broker;
+        inner.snapshot.registration_state = "ready".to_string();
+        inner.snapshot.claim_state = claim_state.to_string();
+        inner.snapshot.claim = claim;
+        inner.snapshot.presence = Some(PresenceDisplay {
+            state: "connecting".to_string(),
+            session_epoch: Some(session_epoch),
+            seq: 0,
+            last_seen: None,
+            error: None,
+        });
+        if claim_state == "ready" {
+            inner.snapshot.claim = None;
+        }
+        inner.snapshot.last_error = None;
+    }
+
+    pub fn presence_ok(&self, session_epoch: i64, seq: i64, last_seen: String) {
+        let mut inner = lock(&self.inner);
+        inner.snapshot.presence = Some(PresenceDisplay {
+            state: "online".to_string(),
+            session_epoch: Some(session_epoch),
+            seq,
+            last_seen: Some(last_seen),
+            error: None,
+        });
+    }
+
+    pub fn presence_error(&self, session_epoch: Option<i64>, message: impl Into<String>) {
+        let mut inner = lock(&self.inner);
+        let previous_seq = inner
+            .snapshot
+            .presence
+            .as_ref()
+            .map(|presence| presence.seq)
+            .unwrap_or(0);
+        inner.snapshot.presence = Some(PresenceDisplay {
+            state: "degraded".to_string(),
+            session_epoch,
+            seq: previous_seq,
+            last_seen: None,
+            error: Some(message.into()),
+        });
     }
 
     pub fn publish_runtime(&self, runtime: Value) {
@@ -195,6 +304,7 @@ mod tests {
         assert_eq!(snapshot.device_name, "Cavo Virtual Device A");
         assert!(snapshot.simulated);
         assert_eq!(snapshot.provisioning_mode, "preprovisioned");
+        assert_eq!(snapshot.registration_state, "ready");
         assert!(!snapshot.claim_supported);
         assert!(snapshot.supported_methods.contains(&"device.device.home"));
         assert_eq!(runtime_message("snapshot", &snapshot.runtime)["seq"], 1);

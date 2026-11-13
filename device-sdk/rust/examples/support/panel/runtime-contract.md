@@ -9,7 +9,7 @@ device console. It replaces the former `VirtualIo` demo behavior for
 - The C device runtime is the only mutable source of device, job, position, and
   simulated camera state. One engine thread serializes MQTT requests,
   WebSocket commands, host I/O callbacks, and monotonic clock ticks.
-- Main (`device:A`) and camera (`device:camera-A`) each use an independent
+- In pre-provisioned mode, main (`device:A`) and camera (`device:camera-A`) each use an independent
   `MqttTransport`, credential, and Frame source identity. They may run in one
   process, but never share a principal or connection. The browser WebSocket is
   a loopback-only UI channel and is never used by maker-desktop.
@@ -19,12 +19,18 @@ device console. It replaces the former `VirtualIo` demo behavior for
 - Frame, Router, Domain trait, relay, common SDK, and app SDK facade contracts
   remain unchanged. The classical protocol additions are the CameraDomain,
   camera event shapes, and `job_id` in an accepted download result.
-- The panel diagnostic snapshot exposes immutable host metadata: a bounded
-  display name, `simulated=true`, `provisioning_mode=preprovisioned`,
-  `claim_supported=false`, and the exact supported method list. These fields
-  are capability truth, not a second device state machine.
-- Cloud claim/PIN and physical homing are not implemented. The virtual runtime
-  implements only explicit simulated `device.device.home`: position state moves
+- The panel diagnostic snapshot exposes a bounded display name,
+  `simulated=true`, provisioning/registration/claim status, camera MQTT
+  capability, presence, and the exact supported method list. These fields are
+  host/Cloud projection, not a second device state machine.
+- Device-registration mode owns a stable private ID/secret, invokes the exact
+  maker-cloud registration/session/presence HTTP DTOs, and activates the main
+  MQTT Frame transport only after registration. The loopback browser calls the
+  runtime's `POST /api/register`; it never stores the secret or reports
+  presence itself. The current Cloud contract does not provision a camera
+  principal, so only the pre-provisioned mode has camera MQTT.
+- Physical homing is not implemented. The virtual runtime implements only
+  explicit simulated `device.device.home`: position state moves
   through `unknown -> homing -> homed|failed`, is reset to `unknown` on boot,
   and never interprets `(0,0,0)` as physical home confirmation.
 
@@ -103,6 +109,25 @@ request; `device.jog.position` is authoritative. The simulated runtime commits
 reason. Load/start/cancel accept an optional `job_id` for compatibility and
 reject a supplied ID that does not match the current job.
 
+## Onboarding and presence
+
+`IOT_PANEL_CLOUD_URL` plus an absolute `IOT_PANEL_IDENTITY_PATH` selects device
+registration mode. The identity file is private, stable across restarts, and
+never exposed through HTTP. First registration is an explicit local action;
+stored registrations resume by opening a new boot session rather than calling
+registration on every heartbeat.
+
+The local runtime validates Cloud broker access against its own ID, connects
+MQTT, and then reports the complete authoritative runtime snapshot every 15
+seconds. Presence uses its own strictly increasing session sequence because a
+heartbeat must advance even when the C runtime state is unchanged. Session
+replacement resets only the presence sequence, not C `device_seq`.
+
+The Cloud response contains a token, PIN, and expiry. Those short-lived values
+are available only from the loopback diagnostic state for UI rendering. The
+Cloud contract has no canonical QR URI, `claim_id`, poll token, or credential
+envelope, so the device adapter does not invent them.
+
 ## WebSocket v1
 
 The endpoint is `GET /api/ws` on `127.0.0.1:8787`. A client command is:
@@ -127,7 +152,9 @@ snapshot and then complete small state messages:
 
 The page renders these messages directly. It does not poll once per second or
 animate progress independently. `GET /api/state` remains a read-only diagnostic
-view of the same snapshot.
+view of the same snapshot. `POST /api/register` accepts only `{}` and is present
+only in device-registration mode; it calls the local runtime adapter, never
+maker-cloud from browser code.
 
 ## Verification
 
