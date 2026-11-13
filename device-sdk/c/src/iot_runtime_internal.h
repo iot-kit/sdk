@@ -31,6 +31,13 @@ typedef enum camera_phase {
     CAMERA_CANCELLED
 } camera_phase;
 
+typedef enum homing_phase {
+    HOMING_UNKNOWN,
+    HOMING_ACTIVE,
+    HOMING_HOMED,
+    HOMING_FAILED
+} homing_phase;
+
 typedef struct tx_item {
     uint8_t data[IOT_TX_FRAME_CAPACITY];
     size_t len;
@@ -78,6 +85,9 @@ struct iot_device {
     double x;
     double y;
     double z;
+    homing_phase homing_phase;
+    uint64_t homing_elapsed_ms;
+    char homing_reason[256];
     bool jog_active;
     char jog_axis;
     double jog_direction;

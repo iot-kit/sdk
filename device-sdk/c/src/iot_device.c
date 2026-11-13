@@ -317,7 +317,8 @@ bool iot_frame_known_method(const iot_frame *frame) {
         "device.job.pause", "device.job.resume", "device.job.cancel",
         "device.jog.start", "device.jog.stop", "device.device.set_light",
         "device.device.beep", "device.device.set_fan",
-        "device.device.get_status", "device.device.estop",
+        "device.device.get_status", "device.device.home",
+        "device.device.estop",
         "device.job.download_progress", "device.job.started",
         "device.job.progress", "device.job.paused", "device.job.resumed",
         "device.job.finished", "device.job.failed",
@@ -336,8 +337,9 @@ bool iot_frame_known_method(const iot_frame *frame) {
     return false;
 }
 
-static bool direct_value(const uint8_t *json, size_t len, const char *key,
-                         const uint8_t **value, size_t *value_len) {
+static bool optional_direct_value(const uint8_t *json, size_t len,
+                                  const char *key, const uint8_t **value,
+                                  size_t *value_len, bool *out_found) {
     cursor p = {json, len, 0};
     bool found = false;
     if (!take(&p, '{')) return false;
@@ -363,7 +365,16 @@ static bool direct_value(const uint8_t *json, size_t len, const char *key,
         if (!take(&p, ',')) return false;
     }
     skip(&p);
-    return found && p.i == p.n;
+    if (p.i != p.n) return false;
+    *out_found = found;
+    return true;
+}
+
+static bool direct_value(const uint8_t *json, size_t len, const char *key,
+                         const uint8_t **value, size_t *value_len) {
+    bool found = false;
+    return optional_direct_value(json, len, key, value, value_len, &found) &&
+           found;
 }
 
 static bool value_string(const uint8_t *value, size_t len, char *out,
@@ -420,6 +431,49 @@ bool iot_json_nested_string(const uint8_t *json, size_t len,
            direct_value(json, len, object_key, &object, &object_len) &&
            direct_value(object, object_len, key, &value, &value_len) &&
            value_string(value, value_len, out, capacity);
+}
+
+bool iot_json_nested_optional_string(const uint8_t *json, size_t len,
+                                     const char *object_key, const char *key,
+                                     char *out, size_t capacity,
+                                     bool *out_present) {
+    const uint8_t *object;
+    const uint8_t *value = NULL;
+    size_t object_len;
+    size_t value_len = 0;
+    bool present = false;
+    if (json == NULL || object_key == NULL || key == NULL || out == NULL ||
+        out_present == NULL ||
+        !direct_value(json, len, object_key, &object, &object_len) ||
+        !optional_direct_value(object, object_len, key, &value, &value_len,
+                               &present)) {
+        return false;
+    }
+    if (!present) {
+        out[0] = '\0';
+        *out_present = false;
+        return true;
+    }
+    if (!value_string(value, value_len, out, capacity)) return false;
+    *out_present = true;
+    return true;
+}
+
+bool iot_json_nested_empty_object(const uint8_t *json, size_t len,
+                                  const char *object_key) {
+    const uint8_t *object;
+    size_t object_len;
+    cursor p;
+    if (json == NULL || object_key == NULL ||
+        !direct_value(json, len, object_key, &object, &object_len)) {
+        return false;
+    }
+    p.s = object;
+    p.n = object_len;
+    p.i = 0;
+    if (!take(&p, '{') || !take(&p, '}')) return false;
+    skip(&p);
+    return p.i == p.n;
 }
 
 bool iot_json_nested_number(const uint8_t *json, size_t len,

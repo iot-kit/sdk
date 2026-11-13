@@ -38,6 +38,12 @@ bool iot_json_root_number(const uint8_t *json, size_t len, const char *key,
 bool iot_json_nested_string(const uint8_t *json, size_t len,
                             const char *object_key, const char *key,
                             char *out, size_t capacity);
+bool iot_json_nested_optional_string(const uint8_t *json, size_t len,
+                                     const char *object_key, const char *key,
+                                     char *out, size_t capacity,
+                                     bool *out_present);
+bool iot_json_nested_empty_object(const uint8_t *json, size_t len,
+                                  const char *object_key);
 bool iot_json_nested_number(const uint8_t *json, size_t len,
                             const char *object_key, const char *key,
                             double *out);

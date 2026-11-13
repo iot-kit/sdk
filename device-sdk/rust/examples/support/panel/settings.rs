@@ -6,6 +6,7 @@ const DEVICE_PRINCIPAL: &str = "device:A";
 const CAMERA_ID: &str = "camera-A";
 const CAMERA_PRINCIPAL: &str = "device:camera-A";
 const DEFAULT_PANEL_ADDRESS: &str = "127.0.0.1:8787";
+const DEFAULT_DEVICE_NAME: &str = "Cavo Virtual Device A";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelSettings {
@@ -14,6 +15,7 @@ pub struct PanelSettings {
     pub device_password: String,
     pub camera_username: String,
     pub camera_password: String,
+    pub device_name: String,
     pub panel_address: SocketAddr,
     pub time_scale: f64,
 }
@@ -29,6 +31,8 @@ impl PanelSettings {
         if camera_username != CAMERA_PRINCIPAL {
             return Err("IOT_TEST_CAMERA_A_USERNAME must be device:camera-A".into());
         }
+        let device_name = optional_env("IOT_PANEL_DEVICE_NAME", DEFAULT_DEVICE_NAME);
+        validate_device_name(&device_name)?;
         let panel_address =
             optional_env("IOT_PANEL_ADDRESS", DEFAULT_PANEL_ADDRESS).parse::<SocketAddr>()?;
         if !panel_address.ip().is_loopback() {
@@ -44,6 +48,7 @@ impl PanelSettings {
             device_password: required_env("IOT_TEST_DEVICE_A_PASSWORD")?,
             camera_username,
             camera_password: required_env("IOT_TEST_CAMERA_A_PASSWORD")?,
+            device_name,
             panel_address,
             time_scale,
         })
@@ -56,6 +61,14 @@ impl PanelSettings {
     pub fn camera_id(&self) -> &'static str {
         CAMERA_ID
     }
+}
+
+fn validate_device_name(value: &str) -> Result<(), Box<dyn Error>> {
+    if value.trim().is_empty() || value.chars().count() > 80 || value.chars().any(char::is_control)
+    {
+        return Err("IOT_PANEL_DEVICE_NAME must be 1-80 printable characters".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,5 +187,13 @@ mod tests {
         ] {
             assert!(BrokerEndpoint::parse(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn device_name_is_bounded_and_printable() {
+        assert!(validate_device_name("Cavo Virtual Device A").is_ok());
+        assert!(validate_device_name(" ").is_err());
+        assert!(validate_device_name("line\nbreak").is_err());
+        assert!(validate_device_name(&"x".repeat(81)).is_err());
     }
 }

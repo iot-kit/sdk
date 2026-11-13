@@ -20,22 +20,53 @@ pub struct PanelSnapshot {
     pub connection_status: String,
     pub broker: String,
     pub device_id: String,
+    pub device_name: String,
+    pub simulated: bool,
+    pub provisioning_mode: &'static str,
+    pub claim_supported: bool,
+    pub supported_methods: Vec<&'static str>,
     pub runtime: Value,
     pub last_error: Option<String>,
     pub recent_events: Vec<LogEvent>,
 }
 
 impl PanelSnapshot {
-    pub fn connecting(broker: String, device_id: String, runtime: Value) -> Self {
+    pub fn connecting(
+        broker: String,
+        device_id: String,
+        device_name: String,
+        runtime: Value,
+    ) -> Self {
         Self {
             connection_status: "connecting".to_string(),
             broker,
             device_id,
+            device_name,
+            simulated: true,
+            provisioning_mode: "preprovisioned",
+            claim_supported: false,
+            supported_methods: supported_methods(),
             runtime,
             last_error: None,
             recent_events: Vec::new(),
         }
     }
+}
+
+fn supported_methods() -> Vec<&'static str> {
+    vec![
+        "device.device.get_status",
+        "device.device.home",
+        "device.jog.start",
+        "device.jog.stop",
+        "device.job.download",
+        "device.job.load",
+        "device.job.start",
+        "device.job.cancel",
+        "device.camera.capture",
+        "device.camera.cancel",
+        "device.camera.get_status",
+    ]
 }
 
 struct HubState {
@@ -157,9 +188,15 @@ mod tests {
         let hub = PanelHub::new(PanelSnapshot::connecting(
             "mqtt://127.0.0.1:1883".to_string(),
             "A".to_string(),
+            "Cavo Virtual Device A".to_string(),
             runtime(1),
         ));
         let (snapshot, updates) = hub.subscribe_snapshot();
+        assert_eq!(snapshot.device_name, "Cavo Virtual Device A");
+        assert!(snapshot.simulated);
+        assert_eq!(snapshot.provisioning_mode, "preprovisioned");
+        assert!(!snapshot.claim_supported);
+        assert!(snapshot.supported_methods.contains(&"device.device.home"));
         assert_eq!(runtime_message("snapshot", &snapshot.runtime)["seq"], 1);
         hub.publish_runtime(runtime(2));
         let message = updates.recv().unwrap();
@@ -174,6 +211,7 @@ mod tests {
         let hub = PanelHub::new(PanelSnapshot::connecting(
             "mqtt://127.0.0.1:1883".to_string(),
             "A".to_string(),
+            "Cavo Virtual Device A".to_string(),
             runtime(1),
         ));
         let (_, updates) = hub.subscribe_snapshot();

@@ -73,6 +73,8 @@ bool iot_device_download_failed(iot_device *device, const char *job_id,
 bool iot_device_load_gcode(iot_device *device, const char *job_id,
                            const uint8_t *gcode, size_t gcode_len,
                            iot_device_error *out_error);
+bool iot_device_home_failed(iot_device *device, const char *reason,
+                            iot_device_error *out_error);
 bool iot_device_camera_upload_complete(iot_device *device,
                                        const char *capture_id,
                                        const char *captured_at,

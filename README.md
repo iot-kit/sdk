@@ -41,6 +41,7 @@ export IOT_TEST_CAMERA_A_PASSWORD='<device:camera-A password>'
 ```sh
 export IOT_TEST_DEVICE_A_USERNAME='device:A'
 export IOT_TEST_CAMERA_A_USERNAME='device:camera-A'
+export IOT_PANEL_DEVICE_NAME='Cavo Virtual Device A'
 export IOT_PANEL_ADDRESS='127.0.0.1:8787'
 export IOT_PANEL_TIME_SCALE='5'
 ```
@@ -71,6 +72,10 @@ curl -s -X POST http://127.0.0.1:8787/api/command \
   -d '{"v":1,"type":"command","id":"status-1","method":"device.device.get_status","params":{}}'
 ```
 
+`GET /api/state` 还暴露设备显示名、`simulated=true`、`provisioning_mode=preprovisioned`、
+`claim_supported=false` 和当前真实支持的方法列表。UI 必须据此禁用尚未实现的 claim/PIN，
+不能把预置 principal 冒充首次注册，也不能把模拟回零冒充物理限位确认。
+
 C runtime 会从预签名 URL 流式下载真实 HTTP(S) 字节，再解析受限的标准 G-code
 子集并按同一单调时钟模拟加工。完整阶段为 `empty -> downloading -> downloaded ->
 loading -> loaded -> running -> finished`；不支持的模式（包括 `G91`）明确进入
@@ -84,6 +89,10 @@ loading -> loaded -> running -> finished`；不支持的模式（包括 `G91`）
 上传失败、取消或晚到成功均不会产生假 ready。该样本显式 `simulated=true`，只验证协议、
 数据面与坐标契约，不是真机定位精度证据。
 
+`device.device.home {}` 是显式模拟回零：权威 `device.jog.position.homing` 从 `unknown`
+进入 `homing`，在确定性 tick 后提交 `homed` 并把模拟坐标置零；失败为 `failed` 并带 reason。
+回零不与 jog 或 running job 并发，重启恢复为 `unknown`，坐标为零本身绝不推断为 homed。
+
 ## Cloud MQTT 有序入口
 
 cloud-sdk 保留 Paho `SetOrderMatters(true)`，但 ordered callback 只复制 topic/payload
@@ -96,13 +105,13 @@ drain 已接收 FIFO 后断开 channel，需重启服务。相同持久 ClientID
 重投未 ACK 消息；随机 ClientID 不承诺补投。正常 `Close` 同样先 drain 再断开。
 该修复不改变协议核、relay 业务规则或 SDK 门面。
 
-## 一期验收边界（2026-11-05）
+## 一期验收边界（截至 2026-11-13）
 
-- C CTest 亲验 `3/3`；iot-panel Rust 测试 `8/8`，其中隔离 MQTT + HTTP + WebSocket
+- C CTest 亲验 `3/3`；iot-panel Rust 测试 `9/9`，其中隔离 MQTT + HTTP + WebSocket
   闭环包含真实 localhost camera PUT、上传字节校验与 ready 状态。
-- protocol workspace 亲验 `37/37`。classical 增加 CameraDomain、camera vectors、权威
-  `job.state`、运行时排序字段和 `jog.position` additive 字段；Frame、Router、Domain trait
-  未改。
+- protocol workspace 亲验 `44/44`。classical 增加 CameraDomain、home/job guard vectors、
+  权威 `job.state`、运行时排序字段和 `jog.position` additive 字段；Frame、Router、
+  Domain trait 未改。
 - cloud-sdk Go 实际为 pass `59`、skip `12`、fail `0`，不是“71 全通过”；作者另跑过
   `go test -race ./...` 与 `go vet ./...`。
 - 总架构已亲跑共享真实 native app A + maker-cloud 授权/S3 + C runtime：`ok=true`，

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #define JOG_EMIT_INTERVAL_MS 100U
+#define HOME_DURATION_MS 500U
 #define CAMERA_FIXTURE_ID "bed-main-v1"
 
 static iot_device singleton;
@@ -106,11 +107,36 @@ static bool handle_download(iot_device *device, const iot_frame *request,
 }
 static bool handle_load(iot_device *device, const iot_frame *request,
                         iot_device_error *error) {
+    char requested_job_id[64];
+    char escaped_job_id[128];
+    char result[192];
+    const char *response = "{\"accepted\":\"load\"}";
+    bool has_job_id;
+    if (!iot_json_nested_optional_string(
+            request->payload, request->payload_len, "params", "job_id",
+            requested_job_id, sizeof(requested_job_id), &has_job_id)) {
+        return iot_queue_error(device, request, "job_id must be a string");
+    }
+    if (has_job_id && (requested_job_id[0] == '\0' ||
+                       strcmp(requested_job_id, device->job_id) != 0)) {
+        return iot_queue_error(device, request,
+                               "job_id does not match active job");
+    }
+    if (has_job_id) {
+        if (!iot_json_escape(requested_job_id, escaped_job_id,
+                             sizeof(escaped_job_id))) {
+            return iot_queue_error(device, request, "job_id is invalid");
+        }
+        (void)snprintf(result, sizeof(result),
+                       "{\"accepted\":\"load\",\"job_id\":\"%s\"}",
+                       escaped_job_id);
+        response = result;
+    }
     if (device->phase != JOB_DOWNLOADED) {
         return iot_queue_error(device, request, "load requires downloaded job");
     }
     device->phase = JOB_LOADING;
-    if (!iot_queue_response(device, request, "{\"accepted\":\"load\"}") ||
+    if (!iot_queue_response(device, request, response) ||
         !iot_commit(device, true, false) ||
         !queue_host_action(device, IOT_DEVICE_HOST_ACTION_LOAD_GCODE, "")) {
         iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
@@ -122,6 +148,35 @@ static bool handle_load(iot_device *device, const iot_frame *request,
 
 static bool handle_start(iot_device *device, const iot_frame *request,
                          iot_device_error *error) {
+    char requested_job_id[64];
+    char escaped_job_id[128];
+    char result[192];
+    const char *response = "{\"accepted\":\"start\"}";
+    bool has_job_id;
+    if (!iot_json_nested_optional_string(
+            request->payload, request->payload_len, "params", "job_id",
+            requested_job_id, sizeof(requested_job_id), &has_job_id)) {
+        return iot_queue_error(device, request, "job_id must be a string");
+    }
+    if (has_job_id && (requested_job_id[0] == '\0' ||
+                       strcmp(requested_job_id, device->job_id) != 0)) {
+        return iot_queue_error(device, request,
+                               "job_id does not match active job");
+    }
+    if (has_job_id) {
+        if (!iot_json_escape(requested_job_id, escaped_job_id,
+                             sizeof(escaped_job_id))) {
+            return iot_queue_error(device, request, "job_id is invalid");
+        }
+        (void)snprintf(result, sizeof(result),
+                       "{\"accepted\":\"start\",\"job_id\":\"%s\"}",
+                       escaped_job_id);
+        response = result;
+    }
+    if (device->homing_phase == HOMING_ACTIVE) {
+        return iot_queue_error(device, request,
+                               "start unavailable while homing");
+    }
     if (device->phase != JOB_LOADED) {
         return iot_queue_error(device, request, "start requires loaded job");
     }
@@ -131,7 +186,7 @@ static bool handle_start(iot_device *device, const iot_frame *request,
     device->processed_ms = 0.0;
     device->percent = 0;
     device->jog_active = false;
-    if (!iot_queue_response(device, request, "{\"accepted\":\"start\"}") ||
+    if (!iot_queue_response(device, request, response) ||
         !iot_commit(device, true, true) ||
         !iot_emit_lifecycle(device, "device.job.started", "{}")) {
         iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
@@ -143,11 +198,36 @@ static bool handle_start(iot_device *device, const iot_frame *request,
 
 static bool handle_cancel(iot_device *device, const iot_frame *request,
                           iot_device_error *error) {
+    char requested_job_id[64];
+    char escaped_job_id[128];
+    char result[192];
+    const char *response = "{\"accepted\":\"cancel\"}";
+    bool has_job_id;
+    if (!iot_json_nested_optional_string(
+            request->payload, request->payload_len, "params", "job_id",
+            requested_job_id, sizeof(requested_job_id), &has_job_id)) {
+        return iot_queue_error(device, request, "job_id must be a string");
+    }
+    if (has_job_id && (requested_job_id[0] == '\0' ||
+                       strcmp(requested_job_id, device->job_id) != 0)) {
+        return iot_queue_error(device, request,
+                               "job_id does not match active job");
+    }
+    if (has_job_id) {
+        if (!iot_json_escape(requested_job_id, escaped_job_id,
+                             sizeof(escaped_job_id))) {
+            return iot_queue_error(device, request, "job_id is invalid");
+        }
+        (void)snprintf(result, sizeof(result),
+                       "{\"accepted\":\"cancel\",\"job_id\":\"%s\"}",
+                       escaped_job_id);
+        response = result;
+    }
     if (device->phase != JOB_RUNNING) {
         return iot_queue_error(device, request, "cancel requires running job");
     }
     device->phase = JOB_CANCELLED;
-    if (!iot_queue_response(device, request, "{\"accepted\":\"cancel\"}") ||
+    if (!iot_queue_response(device, request, response) ||
         !iot_commit(device, true, true)) {
         iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
                   "cancel output queue is full");
@@ -161,7 +241,8 @@ static bool handle_jog_start(iot_device *device, const iot_frame *request,
     char axis[8];
     char direction[8];
     double feedrate;
-    if (device->phase == JOB_RUNNING || device->phase == JOB_LOADING) {
+    if (device->phase == JOB_RUNNING || device->phase == JOB_LOADING ||
+        device->homing_phase == HOMING_ACTIVE) {
         return iot_queue_error(device, request, "jog unavailable while job is active");
     }
     if (!iot_json_nested_string(payload, payload_len, "params", "axis", axis,
@@ -218,6 +299,29 @@ static bool handle_status(iot_device *device, const iot_frame *request,
         !iot_emit_to(device, &target, true, true)) {
         iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
                   "status output queue is full");
+        return false;
+    }
+    return true;
+}
+
+static bool handle_home(iot_device *device, const iot_frame *request,
+                        iot_device_error *error) {
+    if (!iot_json_nested_empty_object(request->payload, request->payload_len,
+                                      "params")) {
+        return iot_queue_error(device, request, "home params must be empty");
+    }
+    if (device->phase == JOB_RUNNING || device->jog_active ||
+        device->homing_phase == HOMING_ACTIVE) {
+        return iot_queue_error(device, request,
+                               "home unavailable while motion is active");
+    }
+    device->homing_phase = HOMING_ACTIVE;
+    device->homing_elapsed_ms = 0;
+    device->homing_reason[0] = '\0';
+    if (!iot_queue_response(device, request, "{\"accepted\":\"home\"}") ||
+        !iot_commit(device, false, true)) {
+        iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                      "home output queue is full");
         return false;
     }
     return true;
@@ -451,6 +555,7 @@ iot_device *iot_device_new(const char *config_json, iot_device_error *error) {
     singleton.time_scale = time_scale;
     singleton.phase = JOB_EMPTY;
     singleton.camera_phase = CAMERA_IDLE;
+    singleton.homing_phase = HOMING_UNKNOWN;
     (void)snprintf(singleton.camera_id, sizeof(singleton.camera_id),
                    "camera-%s", singleton.device_id);
     (void)snprintf(singleton.camera_runtime_id,
@@ -515,6 +620,8 @@ bool iot_device_feed_rx(iot_device *device, const uint8_t *frame_json,
                              request.payload_len);
     } else if (strcmp(request.method, "device.device.get_status") == 0) {
         ok = handle_status(device, &request, error);
+    } else if (strcmp(request.method, "device.device.home") == 0) {
+        ok = handle_home(device, &request, error);
     } else if (strcmp(request.method, "device.camera.capture") == 0) {
         ok = handle_camera_capture(device, &request, error);
     } else if (strcmp(request.method, "device.camera.cancel") == 0) {
@@ -594,7 +701,22 @@ bool iot_device_tick(iot_device *device, uint64_t now_ms,
     }
     elapsed = now_ms - device->last_tick_ms;
     device->last_tick_ms = now_ms;
-    if (device->jog_active && elapsed > 0) {
+    if (device->homing_phase == HOMING_ACTIVE && elapsed > 0) {
+        device->homing_elapsed_ms += elapsed;
+        if (device->homing_elapsed_ms >= HOME_DURATION_MS) {
+            device->x = 0.0;
+            device->y = 0.0;
+            device->z = 0.0;
+            device->homing_phase = HOMING_HOMED;
+            device->homing_reason[0] = '\0';
+            if (!iot_commit(device, false, true)) {
+                iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                              "home completion queue is full");
+                return false;
+            }
+            emit = true;
+        }
+    } else if (device->jog_active && elapsed > 0) {
         advance_jog(device, elapsed);
         emit = now_ms - device->last_emit_ms >= JOG_EMIT_INTERVAL_MS;
         if (emit && !iot_commit(device, false, true)) {
@@ -773,6 +895,26 @@ bool iot_device_load_gcode(iot_device *device, const char *job_id,
     if (!iot_commit(device, true, false)) {
         iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
                   "loaded state queue is full");
+        return false;
+    }
+    return true;
+}
+
+bool iot_device_home_failed(iot_device *device, const char *reason,
+                            iot_device_error *error) {
+    iot_set_error(error, IOT_DEVICE_STATUS_OK, "");
+    if (!live(device) || reason == NULL || reason[0] == '\0' ||
+        device->homing_phase != HOMING_ACTIVE) {
+        iot_set_error(error, IOT_DEVICE_STATUS_INVALID_ARGUMENT,
+                      "active home and non-empty reason are required");
+        return false;
+    }
+    (void)snprintf(device->homing_reason, sizeof(device->homing_reason), "%s",
+                   reason);
+    device->homing_phase = HOMING_FAILED;
+    if (!iot_commit(device, false, true)) {
+        iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
+                      "home failure queue is full");
         return false;
     }
     return true;

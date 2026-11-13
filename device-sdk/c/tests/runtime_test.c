@@ -139,6 +139,8 @@ int main(int argc, char **argv) {
     require(strstr(output, "device.job.state") != NULL, "job snapshot event");
     require(strstr(output, "device.jog.position") != NULL,
             "position snapshot event");
+    require(strstr(output, "\"homing\":\"unknown\"") != NULL,
+            "home state starts unknown after boot");
 
     feed_target(device, "camera-isolated-device", 20,
                 "device.camera.get_status", "{}");
@@ -321,12 +323,53 @@ int main(int argc, char **argv) {
     snapshot(device, state, sizeof(state));
     require(strstr(state, "\"x\":1.000000") != NULL,
             "jog integrates elapsed time");
+    feed(device, 30, "device.device.home", "{}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"err\"") != NULL,
+            "home rejects active jog motion");
     feed(device, 3, "device.jog.stop", "{\"axis\":\"x\"}");
     (void)drain(device, output, sizeof(output));
     require(iot_device_tick(device, 300, &error), "stopped tick");
     snapshot(device, state, sizeof(state));
     require(strstr(state, "\"x\":1.000000") != NULL,
             "jog stop freezes position");
+
+    feed(device, 31, "device.device.home", "{\"unexpected\":true}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"err\"") != NULL,
+            "home requires empty params");
+    feed(device, 32, "device.device.home", "{}");
+    require(drain(device, output, sizeof(output)) == 2,
+            "home response and homing state");
+    require(strstr(output, "\"accepted\":\"home\"") != NULL,
+            "home response is accepted only");
+    require(strstr(output, "\"homing\":\"homing\"") != NULL,
+            "home enters authoritative homing state");
+    require(iot_device_tick(device, 799, &error), "home in-progress tick");
+    snapshot(device, state, sizeof(state));
+    require(strstr(state, "\"homing\":\"homing\"") != NULL &&
+                strstr(state, "\"x\":1.000000") != NULL,
+            "home does not zero coordinates before completion");
+    require(iot_device_tick(device, 800, &error), "home completion tick");
+    require(drain(device, output, sizeof(output)) == 1,
+            "home completion state event");
+    require(strstr(output, "\"homing\":\"homed\"") != NULL &&
+                strstr(output, "\"x\":0.000000") != NULL,
+            "completed simulated home commits homed zero");
+
+    feed(device, 33, "device.device.home", "{}");
+    (void)drain(device, output, sizeof(output));
+    require(iot_device_home_failed(device, "simulated limit unavailable",
+                                   &error),
+            "home failure callback");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"homing\":\"failed\"") != NULL &&
+                strstr(output, "simulated limit unavailable") != NULL,
+            "home failure is authoritative and structured");
+    feed(device, 34, "device.device.home", "{}");
+    (void)drain(device, output, sizeof(output));
+    require(iot_device_tick(device, 1300, &error), "home retry completes");
+    (void)drain(device, output, sizeof(output));
 
     feed(device, 4, "device.job.download",
          "{\"file_url\":\"http://127.0.0.1/job.gcode\"}");
@@ -353,10 +396,18 @@ int main(int argc, char **argv) {
             "download complete");
     (void)drain(device, output, sizeof(output));
 
-    feed(device, 5, "device.job.load", "{}");
+    feed(device, 35, "device.job.load", "{\"job_id\":\"wrong-job\"}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"err\"") != NULL,
+            "load rejects a mismatched job id");
+    feed(device, 5, "device.job.load",
+         "{\"job_id\":\"boot-test-job-1\"}");
     (void)drain(device, output, sizeof(output));
     require(strstr(output, "\"phase\":\"loading\"") != NULL,
             "loading phase is explicit");
+    require(strstr(output, "\"accepted\":\"load\","
+                           "\"job_id\":\"boot-test-job-1\"") != NULL,
+            "guarded load echoes current job id");
     require(iot_device_poll_host_action(device, &action, &error),
             "load host action");
     require(action.kind == IOT_DEVICE_HOST_ACTION_LOAD_GCODE,
@@ -368,11 +419,23 @@ int main(int argc, char **argv) {
     require(strstr(output, "\"phase\":\"loaded\"") != NULL,
             "loaded phase");
 
-    feed(device, 6, "device.job.start", "{}");
+    feed(device, 36, "device.job.start", "{\"job_id\":\"wrong-job\"}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"err\"") != NULL,
+            "start rejects a mismatched job id");
+    feed(device, 6, "device.job.start",
+         "{\"job_id\":\"boot-test-job-1\"}");
     (void)drain(device, output, sizeof(output));
     require(strstr(output, "\"phase\":\"running\"") != NULL,
             "running phase");
-    require(iot_device_tick(device, 400, &error), "processing tick");
+    require(strstr(output, "\"accepted\":\"start\","
+                           "\"job_id\":\"boot-test-job-1\"") != NULL,
+            "guarded start echoes current job id");
+    feed(device, 37, "device.device.home", "{}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"err\"") != NULL,
+            "home rejects running job motion");
+    require(iot_device_tick(device, 1400, &error), "processing tick");
     (void)drain(device, output, sizeof(output));
     snapshot(device, state, sizeof(state));
     require(strstr(state, "\"phase\":\"finished\"") != NULL,
@@ -388,7 +451,8 @@ int main(int argc, char **argv) {
     require(iot_device_download_complete(device, "boot-test-job-2", &error),
             "second download complete");
     (void)drain(device, output, sizeof(output));
-    feed(device, 8, "device.job.load", "{}");
+    feed(device, 8, "device.job.load",
+         "{\"job_id\":\"boot-test-job-2\"}");
     (void)drain(device, output, sizeof(output));
     require(iot_device_poll_host_action(device, &action, &error),
             "second load action");
@@ -410,7 +474,8 @@ int main(int argc, char **argv) {
     require(iot_device_download_complete(device, "boot-test-job-3", &error),
             "maker sample download complete");
     (void)drain(device, output, sizeof(output));
-    feed(device, 10, "device.job.load", "{}");
+    feed(device, 10, "device.job.load",
+         "{\"job_id\":\"boot-test-job-3\"}");
     (void)drain(device, output, sizeof(output));
     require(iot_device_poll_host_action(device, &action, &error),
             "maker sample load action");
@@ -420,6 +485,28 @@ int main(int argc, char **argv) {
     (void)drain(device, output, sizeof(output));
     require(strstr(output, "\"phase\":\"loaded\"") != NULL,
             "real maker-desktop sample reaches loaded");
+
+    feed(device, 38, "device.job.start", "{\"job_id\":\"wrong-job\"}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"err\"") != NULL,
+            "sample start rejects stale job id");
+    feed(device, 39, "device.job.start",
+         "{\"job_id\":\"boot-test-job-3\"}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"phase\":\"running\"") != NULL,
+            "sample starts with current job id");
+    feed(device, 40, "device.job.cancel", "{\"job_id\":\"wrong-job\"}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"err\"") != NULL,
+            "cancel rejects stale job id");
+    feed(device, 41, "device.job.cancel",
+         "{\"job_id\":\"boot-test-job-3\"}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"phase\":\"cancelled\"") != NULL,
+            "cancel accepts the current job id");
+    require(strstr(output, "\"accepted\":\"cancel\","
+                           "\"job_id\":\"boot-test-job-3\"") != NULL,
+            "guarded cancel echoes current job id");
 
     free(maker_sample);
     iot_device_free(device);

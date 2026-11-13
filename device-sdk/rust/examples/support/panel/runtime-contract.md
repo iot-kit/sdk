@@ -19,6 +19,14 @@ device console. It replaces the former `VirtualIo` demo behavior for
 - Frame, Router, Domain trait, relay, common SDK, and app SDK facade contracts
   remain unchanged. The classical protocol additions are the CameraDomain,
   camera event shapes, and `job_id` in an accepted download result.
+- The panel diagnostic snapshot exposes immutable host metadata: a bounded
+  display name, `simulated=true`, `provisioning_mode=preprovisioned`,
+  `claim_supported=false`, and the exact supported method list. These fields
+  are capability truth, not a second device state machine.
+- Cloud claim/PIN and physical homing are not implemented. The virtual runtime
+  implements only explicit simulated `device.device.home`: position state moves
+  through `unknown -> homing -> homed|failed`, is reset to `unknown` on boot,
+  and never interprets `(0,0,0)` as physical home confirmation.
 
 ## State and ordering
 
@@ -87,6 +95,13 @@ Jog uses the same position state. One `device.jog.start` begins continuous
 motion along `axis` and `direction` at `feedrate`; `device.jog.stop` stops that
 axis. Ticks publish position at approximately 100 ms intervals. Job motion and
 jog cannot run concurrently.
+
+Home is mutually exclusive with jog and running jobs. Its ACK only accepts the
+request; `device.jog.position` is authoritative. The simulated runtime commits
+`homing`, completes after 500 ms of injected monotonic time, then commits
+`homed` and zero coordinates. A host-injected failure commits `failed` with a
+reason. Load/start/cancel accept an optional `job_id` for compatibility and
+reject a supplied ID that does not match the current job.
 
 ## WebSocket v1
 

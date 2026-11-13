@@ -8,6 +8,7 @@
 //! Optional environment:
 //! - `IOT_TEST_DEVICE_A_USERNAME`, default `device:A`
 //! - `IOT_TEST_CAMERA_A_USERNAME`, default `device:camera-A`
+//! - `IOT_PANEL_DEVICE_NAME`, default `Cavo Virtual Device A`
 //! - `IOT_PANEL_ADDRESS`, default `127.0.0.1:8787`
 //! - `IOT_PANEL_TIME_SCALE`, default `20`
 
@@ -44,12 +45,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     let broker = settings.broker.display_url();
     let device_id = settings.device_id().to_string();
     let camera_id = settings.camera_id().to_string();
+    let device_name = settings.device_name.clone();
     let runtime_id = unique_runtime_id();
     let mut runtime = CRuntime::new(&device_id, &runtime_id, settings.time_scale)?;
     let initial_state = runtime.snapshot()?;
     let hub = Arc::new(PanelHub::new(PanelSnapshot::connecting(
         broker.clone(),
         device_id.clone(),
+        device_name,
         initial_state,
     )));
 
@@ -141,6 +144,7 @@ mod integration_tests {
         let hub = Arc::new(PanelHub::new(PanelSnapshot::connecting(
             format!("mqtt://127.0.0.1:{}", broker.port()),
             "A".to_string(),
+            "Cavo Virtual Device A".to_string(),
             initial,
         )));
         hub.set_connected();
@@ -264,6 +268,21 @@ mod integration_tests {
         let after_stop = hub.snapshot();
         assert_eq!(after_stop.runtime["state"]["position"]["x"], stopped_x);
 
+        let home = ws_command(&mut ws, "home", "device.device.home", json!({}));
+        assert!(home["ok"].as_bool().unwrap());
+        assert_eq!(home["result"]["accepted"], "home");
+        let homing = read_ws_until(&mut ws, |message| {
+            message["type"] == "state" && message["state"]["position"]["homing"] == "homing"
+        });
+        assert_eq!(homing["state"]["position"]["simulated"], true);
+        let homed = read_ws_until(&mut ws, |message| {
+            message["type"] == "state" && message["state"]["position"]["homing"] == "homed"
+        });
+        assert_eq!(homed["state"]["position"]["x"], 0.0);
+        assert_eq!(homed["state"]["position"]["y"], 0.0);
+        assert_eq!(homed["state"]["position"]["z"], 0.0);
+        assert_eq!(homed["state"]["position"]["simulated"], true);
+
         ws_command(
             &mut ws,
             "download",
@@ -297,14 +316,33 @@ mod integration_tests {
             SAMPLE_GCODE.len()
         );
 
-        ws_command(&mut ws, "load", "device.job.load", json!({}));
+        let job_id = downloaded["state"]["job"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let load = ws_command(
+            &mut ws,
+            "load",
+            "device.job.load",
+            json!({ "job_id": job_id }),
+        );
+        assert!(load["ok"].as_bool().unwrap());
+        assert_eq!(load["result"]["job_id"], job_id);
         for phase in ["loading", "loaded"] {
             let browser = read_ws_job_phase(&mut ws, phase);
             let mqtt = wait_app_job(&mut app, handle, |job| job["phase"] == phase);
             assert_same_job_commit(&browser, &mqtt);
         }
 
-        ws_command(&mut ws, "start", "device.job.start", json!({}));
+        let start = ws_command(
+            &mut ws,
+            "start",
+            "device.job.start",
+            json!({ "job_id": job_id }),
+        );
+        assert!(start["ok"].as_bool().unwrap());
+        assert_eq!(start["result"]["job_id"], job_id);
         for phase in ["running", "finished"] {
             let browser = read_ws_job_phase(&mut ws, phase);
             let mqtt = wait_app_job(&mut app, handle, |job| job["phase"] == phase);

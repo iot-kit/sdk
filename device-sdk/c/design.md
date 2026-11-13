@@ -52,11 +52,17 @@ Frame size (8 MiB), line length, segment count, and output frame capacity.
 ## Supported behavior
 
 The runtime implements download, load, start, cancel, continuous jog, stop,
-status snapshot/observer registration, download progress, explicit failure,
-and time-scaled G-code simulation. The parser accepts comments, `G21`, `G90`,
+explicit simulated home, status snapshot/observer registration, download
+progress, explicit failure, and time-scaled G-code simulation. The parser accepts comments, `G21`, `G90`,
 `G0`/`G1`, `X`/`Y`/`Z`/`F`/`S`, `M3`/`M4`/`M5`, `M8`/`M9`, and return-to-origin
 motion. Unsupported motion modes and words fail the job explicitly; this is
 not a general-purpose or xTool-dialect interpreter.
+
+Home is authoritative position state, not a coordinate shortcut. It starts at
+`unknown` on every boot, commits `homing`, and completes deterministically as
+`homed` after 500 ms of injected monotonic time; failure carries an escaped
+reason. It is mutually exclusive with jog and running jobs, and its simulated
+zero never claims physical limit-switch confirmation.
 
 The camera endpoint implements `capture`, `cancel`, and `get_status` with its
 own runtime ID, monotonically increasing sequence, and observer set. Capture

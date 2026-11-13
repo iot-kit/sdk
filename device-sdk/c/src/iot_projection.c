@@ -34,6 +34,11 @@ static const char *camera_phase_name(camera_phase phase) {
     return names[(size_t)phase];
 }
 
+static const char *homing_phase_name(homing_phase phase) {
+    static const char *names[] = {"unknown", "homing", "homed", "failed"};
+    return names[(size_t)phase];
+}
+
 bool iot_json_escape(const char *input, char *out, size_t capacity) {
     size_t used = 0;
     while (*input != '\0') {
@@ -245,13 +250,25 @@ static bool job_params(const iot_device *device, char *out, size_t capacity) {
 
 static bool position_params(const iot_device *device, char *out,
                             size_t capacity) {
-    int length = snprintf(
-        out, capacity,
-        "{\"x\":%.6f,\"y\":%.6f,\"z\":%.6f,"
-        "\"runtime_id\":\"%s\",\"device_seq\":%" PRIu64
-        ",\"simulated\":true}",
-        device->x, device->y, device->z, device->runtime_id,
-        device->device_seq);
+    char escaped_reason[512];
+    char reason[544];
+    int length;
+    if (device->homing_phase == HOMING_FAILED) {
+        if (!iot_json_escape(device->homing_reason, escaped_reason,
+                             sizeof(escaped_reason))) return false;
+        length = snprintf(reason, sizeof(reason), ",\"reason\":\"%s\"",
+                          escaped_reason);
+        if (length <= 0 || (size_t)length >= sizeof(reason)) return false;
+    } else {
+        reason[0] = '\0';
+    }
+    length = snprintf(out, capacity,
+                      "{\"x\":%.6f,\"y\":%.6f,\"z\":%.6f,"
+                      "\"runtime_id\":\"%s\",\"device_seq\":%" PRIu64
+                      ",\"homing\":\"%s\"%s,\"simulated\":true}",
+                      device->x, device->y, device->z, device->runtime_id,
+                      device->device_seq,
+                      homing_phase_name(device->homing_phase), reason);
     return length > 0 && (size_t)length < capacity;
 }
 
