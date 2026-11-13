@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Cavo 虚拟设备 · 控制台设计样板</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#e6e8e5;color:#343a36;font:13px/1.5 'Avenir Next','PingFang SC','Microsoft YaHei',sans-serif}button,input,select{font:inherit}button,select{cursor:pointer}button:disabled{cursor:not-allowed}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #35877c;outline-offset:3px}button{touch-action:manipulation}button:disabled{opacity:.4}button:not(:disabled):active{transform:translateY(2px);box-shadow:none!important}button{transition:transform 110ms ease,background 140ms ease,box-shadow 140ms ease}input,select{max-width:100%}.review{padding:12px 24px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;border-bottom:1px solid #cdd2cd;background:#f3f4f1}.review strong{font-weight:600}.review small{display:block;font-size:11px;color:#667068}.review-controls{display:flex;gap:12px;margin-left:auto;align-items:center;flex-wrap:wrap}.review label{display:flex;gap:7px;align-items:center;font-size:11px}.review select,.review button{background:#fff;border:1px solid #cbd1cb;border-radius:6px;padding:6px 9px;color:#343a36}.stage{padding:24px;display:grid;place-items:start center;overflow:auto}.console{--paper:#f3f4ef;--surface:#fcfcf8;--inset:#e5e9e1;--ink:#26352e;--muted:#637269;--line:#c5cdc2;--accent:#34735a;--on-accent:#fff;--soft:#e1eee4;--good:#327650;--bad:#af3b3e;--warn:#8a591c;--machine:#bac6b8;--metal:#dde3d8;--bed:#e8e5dc;--grid:#c9c9ba;--wood:#d3b284;--engrave:#684b2d;--screen:#dce6d7;--shadow:#22382920;width:min(1400px,100%);height:810px;min-height:720px;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--line);border-radius:18px;background:var(--paper);color:var(--ink);box-shadow:0 18px 50px #1c30251a;position:relative}
+.console[data-mode=dark]{--paper:#222a25;--surface:#2c3630;--inset:#1c241f;--ink:#eef2e9;--muted:#aebbad;--line:#465449;--accent:#a0d6af;--on-accent:#193421;--soft:#354b3a;--good:#9cdeb1;--bad:#ffb1aa;--warn:#ebc48b;--machine:#4b5f50;--metal:#6b7b68;--bed:#74776b;--grid:#535c50;--screen:#182b22;--shadow:#0005}
+.product-header{display:flex;align-items:center;gap:18px;padding:21px 26px;border-bottom:1px solid var(--line);background:var(--surface)}.identity{min-width:0}.eyebrow{font-size:10px;letter-spacing:.14em;color:var(--muted);font-weight:600}.name{border:0;border-bottom:1px solid transparent;background:transparent;color:var(--ink);font-size:22px;letter-spacing:-.04em;font-weight:600;width:280px;max-width:100%;padding:2px 0}.name:hover{border-color:var(--line)}.identity small{display:block;color:var(--muted);font-size:11px}.status-led{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--muted);margin-right:7px;vertical-align:1px}.status-led.on{background:var(--good);box-shadow:0 0 0 3px color-mix(in srgb,var(--good) 13%,transparent)}.status-led.warn{background:var(--warn)}.status-led.error{background:var(--bad)}.connections{margin-left:auto;display:flex;gap:22px}.connections b{font-size:12px;font-weight:500}.connections small{font-size:10px;display:block;color:var(--muted);padding-left:14px}.button{border:1px solid var(--line);background:var(--surface);color:var(--ink);padding:9px 13px;border-radius:8px;font-weight:500;white-space:nowrap}.button.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.button.danger{background:var(--bad);border-color:var(--bad);color:var(--surface)}.button.quiet{background:transparent}.binding-strip{display:flex;gap:22px;padding:9px 26px;border-bottom:1px solid var(--line);align-items:center;color:var(--muted);font-size:11px}.binding-strip b{color:var(--ink);font-weight:500}.binding-strip .simulated{margin-left:auto;color:var(--accent);font-size:10px;letter-spacing:.06em}.workspace{display:grid;grid-template-columns:minmax(420px,1fr) 335px;flex:1;min-height:0}.machine-room{min-height:0;position:relative;display:flex;flex-direction:column;padding:20px 28px 12px;background:radial-gradient(ellipse at 45% 20%,color-mix(in srgb,var(--surface) 80%,transparent),transparent 70%),var(--inset);overflow:hidden}.section-heading{display:flex;align-items:center;gap:9px;font-size:12px;font-weight:600;margin:0}.section-heading small{margin-left:auto;font-size:10px;color:var(--muted);font-weight:400}.machine-stage{position:relative;flex:1;min-height:0;display:grid;place-items:center}.machine{width:min(100%,510px);max-height:100%;aspect-ratio:1.12;position:relative;filter:drop-shadow(0 14px 12px var(--shadow))}.machine-frame{position:absolute;inset:6% 2% 6%;border:13px solid var(--machine);border-radius:13px;background:var(--metal);box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--ink) 16%,transparent),0 2px 0 var(--line)}.machine-frame:before,.machine-frame:after{content:'';position:absolute;width:6px;top:5%;bottom:5%;background:repeating-linear-gradient(0deg,var(--machine) 0 3px,var(--line) 3px 5px);border-radius:5px;left:10px}.machine-frame:after{left:auto;right:10px}.machine-bed{position:absolute;inset:10% 10% 13%;width:80%;height:77%;overflow:visible}.bed-fill{fill:var(--bed)}.grid-line{stroke:var(--grid);stroke-width:.6}.frame-line{fill:none;stroke:var(--ink);stroke-opacity:.2;stroke-width:1}.machine-bed text{font-family:'Avenir Next','PingFang SC',sans-serif;fill:var(--muted);font-size:9px}.workpiece{fill:var(--wood);stroke:#a88658;stroke-width:1}.wood-grain{fill:none;stroke:#9b784b;stroke-width:.4;opacity:.3}.engraving{fill:none;stroke:var(--engrave);stroke-width:1.3}.art-title{font-family:'Songti SC',serif!important;font-size:12px!important;fill:var(--engrave)!important;font-weight:600}.travel-guide{stroke:var(--accent);stroke-width:.7;stroke-dasharray:3 4;opacity:.45}.carriage{fill:var(--machine);stroke:var(--line);stroke-width:1}.head-block{fill:var(--ink)}.head-light{fill:var(--accent)}.head-target{stroke:var(--accent);stroke-width:1;fill:none}.axis-labels{position:absolute;bottom:1%;left:11%;right:11%;display:flex;justify-content:space-between;color:var(--muted);font-size:10px}.camera-unit{position:absolute;right:3%;top:0;border:1px solid var(--line);border-radius:8px;background:var(--surface);width:50px;height:32px;display:grid;place-items:center;transform:rotate(-8deg);box-shadow:0 4px 8px var(--shadow)}.camera-unit:before{content:'';width:17px;height:17px;border:4px solid var(--ink);background:var(--accent);border-radius:50%;opacity:.45}.camera-unit[data-online=true]:before{opacity:1}.camera-unit:after{content:'';position:absolute;top:30px;width:5px;height:20px;background:var(--machine)}.bed-caption{display:flex;gap:16px;align-items:center;padding:4px 0 0;color:var(--muted);font-size:11px}.bed-caption b{color:var(--ink);font-weight:500}.bed-caption span:last-child{margin-left:auto}.control-panel{padding:22px 24px 15px;border-left:1px solid var(--line);background:var(--surface);overflow:auto;min-height:0}.readout{background:var(--screen);border:1px solid var(--line);border-radius:8px;padding:12px 15px;margin:12px 0 10px;box-shadow:inset 0 2px 5px var(--shadow);font-variant-numeric:tabular-nums}.coord{display:flex;align-items:baseline;gap:12px}.coord+.coord{margin-top:3px}.coord label{color:var(--muted);font-size:12px;width:13px}.coord output{font:30px/1.32 'SFMono-Regular',Menlo,Consolas,monospace;letter-spacing:-.06em;flex:1;text-align:right}.coord small{font-size:9px;color:var(--muted)}.home-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px}.home-row output{color:var(--warn)}.home-row output[data-home=homed]{color:var(--good)}.home-row output[data-home=failed]{color:var(--bad)}.home-row .button{padding:6px 12px}.motion-controls{display:grid;grid-template-columns:1fr 56px;gap:18px;margin:18px auto 12px;max-width:260px}.dpad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.jog-key{border:1px solid var(--line);border-bottom-width:3px;border-radius:9px;background:linear-gradient(var(--surface),var(--inset));color:var(--ink);font-weight:600;font-size:14px;min-height:46px;box-shadow:0 2px 3px var(--shadow);user-select:none;touch-action:none}.jog-key:disabled{box-shadow:none}.jog-key[data-held=true]{transform:translateY(2px);border-bottom-width:1px;background:var(--soft);color:var(--accent);box-shadow:inset 0 2px 3px var(--shadow)}.dpad .north{grid-column:2}.dpad .west{grid-column:1}.dpad .center{display:grid;place-items:center;color:var(--muted);font-size:10px}.dpad .south{grid-column:2}.z-pad{border-left:1px solid var(--line);padding-left:14px;display:grid;grid-template-rows:1fr 22px 1fr;gap:2px;text-align:center;align-items:center}.z-pad .jog-key{height:46px;min-width:42px}.z-pad small{color:var(--muted);font-size:10px}.speed-label{display:flex;align-items:baseline;justify-content:space-between;margin-top:12px;font-size:11px;color:var(--muted)}.speed-label output{color:var(--ink);font-variant-numeric:tabular-nums}input[type=range]{width:100%;accent-color:var(--accent);margin:10px 0 0}.control-hint{font-size:10px;color:var(--muted);margin:8px 0 0;min-height:30px}.separator{height:1px;background:var(--line);margin:17px 0}.camera-status{font-size:11px;display:flex;align-items:center;justify-content:space-between;color:var(--muted)}.camera-status b{color:var(--ink);font-weight:500}.job-dock{border-top:1px solid var(--line);background:var(--surface);padding:17px 26px 16px;display:grid;grid-template-columns:minmax(180px,.9fr) minmax(220px,1fr) auto;gap:26px;align-items:center}.job-file strong{font-size:13px;font-weight:600;display:block}.job-file small{display:block;color:var(--muted);font-size:10px;margin-top:4px}.job-state-head{display:flex;align-items:center;justify-content:space-between;font-size:12px;gap:8px;margin-bottom:9px}.job-state-head output{font:11px Menlo,Consolas,monospace;color:var(--muted)}progress{display:block;width:100%;height:5px;border:0;border-radius:4px;overflow:hidden;background:var(--inset);accent-color:var(--accent)}progress::-webkit-progress-bar{background:var(--inset)}progress::-webkit-progress-value{background:var(--accent)}.job-fine{display:flex;justify-content:space-between;font-size:10px;color:var(--muted);margin-top:7px;min-height:15px}.job-actions{display:flex;gap:7px;align-items:center}.job-actions button{min-height:38px}.product-footer{padding:8px 26px;background:var(--paper);border-top:1px solid var(--line);display:flex;align-items:center;gap:12px;font-size:10px;color:var(--muted);min-height:36px}.product-footer output{flex:1}.product-footer .button{padding:2px 8px;font-size:10px}.live-dot{width:5px;height:5px;border-radius:50%;background:var(--accent)}.sheet-backdrop{position:absolute;inset:0;background:#11251b45;z-index:10;display:grid;place-items:center;padding:22px;backdrop-filter:blur(3px)}[hidden]{display:none!important}.claim-sheet{width:405px;max-width:100%;max-height:100%;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:28px;box-shadow:0 20px 70px #0003;animation:sheet-enter 240ms cubic-bezier(.2,.8,.2,1) both}.sheet-header{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}.claim-sheet h2{font-size:22px;margin:6px 0 0;letter-spacing:-.04em}.claim-sheet p{font-size:12px;color:var(--muted);margin:9px 0}.close-button{border:0;background:var(--inset);color:var(--ink);font-size:18px;border-radius:50%;width:30px;height:30px}.qr-placeholder{width:130px;height:130px;margin:22px auto 12px;display:grid;place-items:center;background:var(--inset);border:1px dashed var(--line);border-radius:12px}.qr-placeholder svg{width:75px;height:75px;fill:var(--ink)}.qr-placeholder span{font-size:10px;color:var(--muted)}.pin-label{text-align:center;color:var(--muted);font-size:11px}.pin{display:block;text-align:center;font:32px/1.8 Menlo,Consolas,monospace;letter-spacing:.2em;color:var(--ink);padding-left:.2em}.expiry{text-align:center;color:var(--warn);font-size:11px}.claim-name{padding:12px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:18px 0;display:flex;justify-content:space-between;gap:12px;font-size:11px}.claim-name b{font-weight:600}.claim-sheet .button{width:100%;margin-top:6px}.claim-note{font-size:10px!important;text-align:center}.success-mark{width:65px;height:65px;display:grid;place-items:center;background:var(--soft);color:var(--accent);border-radius:50%;margin:25px auto 20px;font-size:30px}.event-panel{max-width:1400px;margin:0 auto 20px;padding:0 24px;font-size:11px;color:#58665d}.event-panel summary{cursor:pointer;font-weight:600;padding:6px 0}.event-controls{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}.event-controls button{padding:6px 10px;background:#f6f7f4;border:1px solid #c4cec4;border-radius:6px;color:#37443b}.event-panel p{margin:5px 0}.event-panel code{font-size:10px}.event-log{margin:10px 0;padding:10px 0;border-top:1px solid #c2ccc2;max-height:130px;overflow:auto;font:11px/1.7 Menlo,Consolas,monospace;white-space:pre-wrap}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}@keyframes sheet-enter{from{opacity:0;transform:translateY(15px) scale(.985)}to{opacity:1;transform:none}}
+@media(max-width:1100px){.workspace{grid-template-columns:minmax(350px,1fr) 300px}.control-panel{padding:20px}.job-dock{gap:15px;grid-template-columns:1fr 1fr}.job-actions{grid-column:1/-1;justify-content:flex-end}.connections{gap:12px}.product-header{gap:12px}.stage{padding:16px}.console{height:850px}.machine-room{padding:20px}.name{width:250px}}
+@media(max-width:760px){.console{height:1020px;min-height:0}.workspace{grid-template-columns:minmax(260px,1fr) 245px}.product-header{flex-wrap:wrap;padding:16px}.identity{flex:1}.name{font-size:19px;width:210px}.connections{order:3;width:100%;margin:0}.binding-strip{padding:8px 16px;gap:12px;flex-wrap:wrap}.control-panel{padding:16px}.coord output{font-size:24px}.machine-room{padding:15px}.machine-stage{align-items:start;padding-top:40px}.machine{width:100%;aspect-ratio:1}.motion-controls{gap:10px}.job-dock{padding:14px 16px}.product-footer{padding:8px 16px}.stage{padding:12px}.review{padding:12px}.review-controls{margin:0}}
+@media(max-width:560px){.console{height:auto;max-height:none}.workspace{display:block}.machine-room{height:355px;min-height:355px}.machine-stage{padding:0;min-height:260px}.machine{height:270px;width:310px;aspect-ratio:auto}.control-panel{border:0;border-top:1px solid var(--line);overflow:visible;display:grid;grid-template-columns:1fr 1fr;gap:10px 18px}.control-panel>.section-heading{grid-column:1/-1}.readout{margin:0}.home-row{grid-column:1}.motion-controls{grid-column:2;grid-row:2/4;margin:0;align-self:center;grid-template-columns:1fr;gap:10px}.z-pad{border:0;padding:0;display:flex;justify-content:space-between;gap:5px}.z-pad .jog-key{min-height:38px;height:38px;flex:1}.control-panel .separator{grid-column:1/-1;margin:2px 0}.speed-group{grid-column:1/-1}.control-hint{grid-column:1/-1;min-height:0;margin:0}.camera-status{grid-column:1/-1}.jog-key{min-height:42px}.coord output{font-size:23px}.job-dock{display:block}.job-state{margin:15px 0}.job-actions{flex-wrap:wrap;justify-content:stretch}.job-actions .button{flex:1}.binding-strip .simulated{width:100%;margin:0}.bed-caption{font-size:9px}.product-footer{align-items:flex-start}.product-footer output{min-width:0}.review-controls{gap:10px}.product-header>.button{font-size:11px;padding:8px}.claim-sheet{padding:22px}.sheet-backdrop{position:fixed}.stage{overflow:visible}.event-panel{padding:0 16px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<header class="review"><div><strong>虚拟设备控制台 · 第一稿</strong><small>离线可点击 · 待用户确认 · 外部评审工具</small></div><div class="review-controls">
+<label>场景 <select id="scene"><option value="runtime">当前能力 · 预置凭据</option><option value="claim">首次开机 · 认领契约预演</option></select></label>
+<label>明暗 <select id="mode"><option value="light">Light</option><option value="dark">Dark</option></select></label>
+<label>候选色 <select id="palette"><option value="pine">松绿</option><option value="orange">亮暖橙</option><option value="tiffany">清透青</option><option value="cabernet">赤霞珠红</option></select></label>
+<button id="reset" type="button">重置演示</button></div></header>
+<main class="stage"><article class="console" id="console" data-mode="light" aria-label="虚拟设备控制台">
+<header class="product-header"><div class="identity"><div class="eyebrow">CAVO / VIRTUAL DEVICE</div><label class="sr-only" for="device-name">设备名称</label><input class="name" id="device-name" value="Cavo Virtual A" maxlength="32"><small>桌面运动台 · 设备 A</small></div><div class="connections"><div><b id="main-state"></b><small>主机链路</small></div><div><b id="camera-state"></b><small>相机链路 · 独立连接</small></div></div><button class="button" id="register" type="button">云端上报注册</button></header>
+<div class="binding-strip"><span>注册 <b id="registration"></b></span><span>归属 <b id="ownership"></b></span><span class="simulated">SIMULATED · 离线演示 · 作业 ×5</span></div>
+<div class="workspace"><section class="machine-room" aria-label="设备工作区"><h2 class="section-heading">工作区 <small>400 × 400 mm · 示意范围</small></h2><div class="machine-stage"><div class="machine"><div class="machine-frame"></div><div class="camera-unit" id="camera-unit" data-online="false" aria-hidden="true"></div>
+<svg class="machine-bed" viewBox="-30 -18 450 445" role="img" aria-label="原创虚拟运动台俯视示意，设备头与坐标对应">
+<defs><pattern id="bed-grid" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" class="grid-line"/></pattern></defs><rect width="400" height="400" rx="4" class="bed-fill"/><rect width="400" height="400" fill="url(#bed-grid)"/><path d="M0 0V400H400" class="frame-line"/>
+<g id="ticks"></g><rect x="80" y="260" width="120" height="60" rx="6" class="workpiece"/><path d="M83 272Q116 268 145 273T196 270M83 303Q120 308 150 303T196 305M83 315Q122 312 150 316T195 315" class="wood-grain"/><rect x="85" y="265" width="110" height="50" rx="3" class="engraving"/><path d="M105 306Q110 290 103 275M107 299l-9-4m11-2 7-7m-8 0-9-3m6-2 6-4" class="engraving"/><text x="119" y="293" class="art-title">山野工作室</text><text x="122" y="304" style="font-size:4px;fill:var(--engrave)">MAKE SOMETHING GOOD</text>
+<line id="x-guide" class="travel-guide"/><line id="y-guide" class="travel-guide"/><g id="gantry"><rect x="-12" y="-5" width="424" height="10" rx="3" class="carriage"/><path d="M0 0H400" class="frame-line"/></g><g id="tool-head"><ellipse id="tool-shadow" cx="0" cy="4" rx="13" ry="6" fill="#000" opacity=".12"/><rect x="-13" y="-19" width="26" height="30" rx="4" class="head-block"/><rect x="-7" y="-14" width="14" height="3" rx="1" class="head-light"/><path d="M-3 11h6l-1 6h-4z" class="head-block"/><circle r="21" class="head-target"/><path d="M-26 0h7M19 0h7M0-26v7M0 19v7" class="head-target"/></g>
+<text x="0" y="426">原点 (0, 0)</text><text x="340" y="426">X +</text><text x="-24" y="10">Y +</text></svg><div class="axis-labels"><span>VIRTUAL A / 01</span><span id="motion-state">静止</span></div></div></div><div class="bed-caption"><span>材料 <b>木质铭牌</b></span><span>120 × 60 mm</span><span>原创示意 · 非加工预览</span></div></section>
+<aside class="control-panel" aria-label="轴控与坐标"><h2 class="section-heading">手动轴控 <small>按住移动，松开停止</small></h2><div class="readout" aria-label="模拟设备坐标"><div class="coord"><label for="x">X</label><output id="x">0.000</output><small>mm</small></div><div class="coord"><label for="y">Y</label><output id="y">0.000</output><small>mm</small></div><div class="coord"><label for="z">Z</label><output id="z">0.000</output><small>mm</small></div></div>
+<div class="home-row"><output id="home-state" data-home="unknown">未回零</output><button class="button" type="button" id="home">模拟回零</button></div><div class="motion-controls"><div class="dpad"><button class="jog-key north" type="button" data-axis="y" data-dir="1" aria-label="按住 Y 正向移动">Y+</button><button class="jog-key west" type="button" data-axis="x" data-dir="-1" aria-label="按住 X 负向移动">X−</button><span class="center">XY</span><button class="jog-key" type="button" data-axis="x" data-dir="1" aria-label="按住 X 正向移动">X+</button><button class="jog-key south" type="button" data-axis="y" data-dir="-1" aria-label="按住 Y 负向移动">Y−</button></div><div class="z-pad"><button class="jog-key" type="button" data-axis="z" data-dir="1" aria-label="按住 Z 正向移动">Z+</button><small>Z</small><button class="jog-key" type="button" data-axis="z" data-dir="-1" aria-label="按住 Z 负向移动">Z−</button></div></div>
+<div class="speed-group"><label class="speed-label" for="feed">点动速度 <output id="feed-label">1200 mm/min</output></label><input id="feed" type="range" min="300" max="2400" value="1200" step="300"></div><p class="control-hint" id="control-hint">坐标为零不代表已回零；这是模拟运动。</p><div class="separator"></div><div class="camera-status"><span>材料相机</span><b id="camera-detail">未连接</b></div><p class="control-hint">主机与相机各自连接。相机离线不显示旧照片为实时画面。</p></aside></div>
+<section class="job-dock" aria-label="当前设备唯一作业"><div class="job-file"><div class="eyebrow">CURRENT JOB / SAMPLE</div><strong>山野工作室.gcode</strong><small>本地示例 · 仅演示矩形轮廓 · 不读取真实文件</small></div><div class="job-state"><div class="job-state-head"><strong id="job-phase">尚无作业</strong><output id="job-value">—</output></div><progress id="job-progress" max="100" value="0" aria-label="当前设备作业进度"></progress><div class="job-fine"><span id="job-meta">等待下载</span><span id="job-id">无作业</span></div></div><div class="job-actions"><button type="button" class="button" id="download">下载示例</button><button type="button" class="button" id="load">装载</button><button type="button" class="button primary" id="start">启动作业</button><button type="button" class="button danger" id="stop">停止</button></div></section>
+<footer class="product-footer"><span class="live-dot" aria-hidden="true"></span><output id="command-status" role="status" aria-live="polite">离线设计样板，未连接真实设备。</output><button type="button" class="button quiet" id="snapshot">查看状态</button></footer>
+<div id="claim-overlay" class="sheet-backdrop" hidden><section class="claim-sheet" role="dialog" aria-modal="true" aria-labelledby="claim-title"><div class="sheet-header"><div><div class="eyebrow">DEVICE CLAIM / DEMO</div><h2 id="claim-title">用手机认领设备</h2></div><button class="close-button" type="button" id="close-claim" aria-label="关闭认领面板">×</button></div><div id="claim-content"></div></section></div>
+</article></main>
+<details class="event-panel" id="demo-events"><summary>演示事件与能力边界 · 产品外部</summary><p id="capability-note"></p><div class="event-controls"><button type="button" data-event="registered">注入注册成功</button><button type="button" data-event="claimed">注入手机绑定完成</button><button type="button" data-event="main">切换主机连接</button><button type="button" data-event="camera">切换相机连接</button><button type="button" data-event="expired">使 PIN 过期</button><button type="button" data-event="failed">注入当前动作失败</button></div><p>所有操作仅修改当前页面内存。QR 为占位示意，不可扫描；PIN <code>731208</code> 是固定的公开演示数据。手机稿与设备稿各自独立，无跨页面同步。短时有效期为本地设计提案，待 Cloud 契约确认。</p><p>当前 SDK 以 C runtime 为唯一事实源，支持点动、模拟回零和作业下载 / 装载 / 启动 / 运行停止；无暂停恢复。认领入口尚未实现，预置凭据不等于用户已绑定。真实界面须按能力启用；本稿不连接 MQTT、WebSocket、HTTP 或相机。</p><p>依据：<a href="../../spec/device-claim-mvp/README.md">认领接缝提案</a>、<a href="../../../device-sdk/rust/examples/support/panel/runtime-contract.md">运行时契约</a>。设备结构与铭牌为原创矢量示意；系统字体仅调用，不打包。主题均为候选，非最终品牌裁决。</p><pre class="event-log" id="event-log" aria-label="本地模拟事件记录"></pre></details>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const phaseNames = {empty:'尚无作业',downloading:'下载中',downloaded:'已下载',loading:'装载中',loaded:'已装载',running:'运行中',finished:'已完成',cancelled:'已停止',failed:'失败'};
+  const homeNames = {unknown:'未回零',homing:'回零中',homed:'已模拟回零',failed:'回零失败'};
+  const palettes = {pine:{light:['#34735a','#ffffff','#e1eee4'],dark:['#a0d6af','#193421','#354b3a']},orange:{light:['#ff985e','#46220f','#fff0e1'],dark:['#ffb581','#46220f','#513b2d']},tiffany:{light:['#81d8d0','#123c39','#e3f4f0'],dark:['#81d8d0','#123c39','#294741']},cabernet:{light:['#7a3b42','#ffffff','#f4e9e9'],dark:['#d28d9a','#2a171d','#4b3339']}};
+  const points = [[80,80,0],[200,80,0],[200,140,0],[80,140,0],[80,80,0]];
+  const initialPosition = {x:112,y:110,z:5};
+  let state, pending = null, activeJog = null, lastTick = performance.now(), previousFocus = null;
+  const events = [];
+  function log(text) { events.unshift(text); events.splice(14); $('event-log').textContent = events.join('\n'); }
+  function tell(text) { $('command-status').textContent = text; log(text); }
+  function reset() {
+    pending = null; activeJog = null;
+    const runtime = $('scene').value === 'runtime';
+    state = {scene:runtime?'runtime':'claim',registration:runtime?'preprovisioned':'none',owner:runtime?'unknown':'none',main:runtime,camera:false,homing:'unknown',position:{...initialPosition},seq:0,job:{phase:'empty',percent:0,id:null},claim:null};
+    $('claim-overlay').hidden = true; events.length = 0;
+    tell(runtime?'预置凭据场景 · 全部状态为本地模拟。':'首次开机预演 · 注册与认领能力尚待接入。');
+    render();
+  }
+  function styleTheme() { const [accent,foreground,soft] = palettes[$('palette').value][$('mode').value]; const root = $('console'); root.dataset.mode = $('mode').value; root.style.setProperty('--accent',accent); root.style.setProperty('--on-accent',foreground); root.style.setProperty('--soft',soft); }
+  function led(label, on) { const span = document.createElement('span'); const dot = document.createElement('i'); dot.className = 'status-led' + (on?' on':''); dot.setAttribute('aria-hidden','true'); span.append(dot,document.createTextNode(label)); return span; }
+  function busy() { return !!pending || !!activeJog || state.homing === 'homing' || ['downloading','loading','running'].includes(state.job.phase); }
+  function positionRender() {
+    for (const axis of ['x','y','z']) $(axis).textContent = state.position[axis].toFixed(3);
+    const x = state.position.x, y = 400-state.position.y;
+    $('tool-head').setAttribute('transform',`translate(${x} ${y})`);
+    $('gantry').setAttribute('transform',`translate(0 ${y})`);
+    $('tool-shadow').setAttribute('ry',String(6+state.position.z*.08));
+    for (const [id,attrs] of [['x-guide',{x1:x,x2:x,y1:0,y2:400}],['y-guide',{x1:0,x2:400,y1:y,y2:y}]]) for (const [k,v] of Object.entries(attrs)) $(id).setAttribute(k,v);
+    $('motion-state').textContent = activeJog ? `${activeJog.axis.toUpperCase()} ${activeJog.dir>0?'+':'−'} · 点动中` : state.homing==='homing'?'模拟回零中':state.job.phase==='running'?'运行中 · ×5':'静止';
+  }
+  function render() {
+    $('main-state').replaceChildren(led(state.main?'已连接':'未连接',state.main));
+    $('camera-state').replaceChildren(led(state.camera?'已连接':'未连接',state.camera));
+    $('camera-detail').textContent = state.camera?'已连接 · 模拟相机':'未连接'; $('camera-unit').dataset.online=String(state.camera);
+    $('registration').textContent = {none:'未上报',requesting:'等待注册响应',pending:'已注册 · 待认领',preprovisioned:'预置云资源',claimed:'已注册'}[state.registration];
+    $('ownership').textContent = {none:'未绑定',unknown:'未提供归属信息',bound:'已绑定 · 演示账号'}[state.owner];
+    $('register').disabled = state.scene==='runtime' || state.registration==='requesting' || state.owner==='bound';
+    $('register').textContent = state.scene==='runtime'?'注册能力待接入':state.owner==='bound'?'已绑定':state.registration==='pending'?'查看认领码':state.registration==='requesting'?'等待注册响应':'云端上报注册';
+    $('register').title = state.scene==='runtime'?'当前 SDK claim_supported=false；可在外部切换到认领契约预演。':'';
+    $('capability-note').textContent = state.scene==='runtime'?'当前能力：预置凭据；归属未知；注册按钮禁用。可直接体验本地模拟轴控与作业。':'契约预演：点击云端上报注册后，使用下方“注入注册成功 / 手机绑定完成 / 切换主机连接”逐个查看状态。认领完成不自动变成主机或相机已连接。';
+    $('home-state').textContent = homeNames[state.homing]; $('home-state').dataset.home=state.homing;
+    $('home').disabled = !state.main || busy();
+    for (const key of document.querySelectorAll('.jog-key')) { key.disabled = !state.main || !!pending || state.homing==='homing' || ['downloading','loading','running'].includes(state.job.phase); key.dataset.held=String(activeJog?.button===key); }
+    $('feed').disabled=busy();
+    $('control-hint').textContent = !state.main?'主机未连接，轴控与作业暂不可用。':state.homing==='failed'?'模拟回零失败；可重试，坐标不作为回零证据。':state.job.phase==='running'?'作业运行中，手动轴控暂不可用。':'坐标为零不代表已回零；这是模拟运动。';
+    const job=state.job;
+    $('job-phase').textContent=phaseNames[job.phase];
+    const showPercent=['downloading','running','finished'].includes(job.phase);
+    $('job-value').textContent=showPercent?`${Math.floor(job.percent)}%`:'—';
+    $('job-progress').value=showPercent?job.percent:0;
+    $('job-progress').setAttribute('aria-valuetext',`${phaseNames[job.phase]}${showPercent?' '+Math.floor(job.percent)+'%':''} · 本地模拟`);
+    $('job-meta').textContent=job.phase==='running'?`段 ${job.segment||0} / ${job.plan.length-1} · 模拟 ×5`:job.phase==='failed'?'示例动作失败，可重新下载':job.phase==='downloading'?`${Math.floor(job.percent*128)} / 12800 B · 模拟数据`:job.phase==='finished'?'本地模拟结束，未执行真实加工':job.phase==='cancelled'?'设备模拟状态已停止':job.phase==='loaded'?'设备就绪 · 尚未启动':'下载 → 装载 → 启动';
+    $('job-id').textContent=job.id||'无作业';
+    $('download').disabled=!state.main||busy();
+    $('load').disabled=!state.main||busy()||job.phase!=='downloaded';
+    $('start').disabled=!state.main||busy()||job.phase!=='loaded';
+    $('stop').disabled=!state.main||!!pending||job.phase!=='running';
+    document.querySelectorAll('[data-event]').forEach(button=>{
+      const event=button.dataset.event;
+      button.disabled=event==='registered'?state.registration!=='requesting':event==='claimed'?!(state.registration==='pending'&&state.claim?.expires>Date.now()):event==='expired'?!state.claim: false;
+    });
+    positionRender();
+  }
+  function openClaim() { previousFocus=document.activeElement; $('claim-overlay').hidden=false; renderClaim(); $('close-claim').focus(); }
+  function closeClaim() { $('claim-overlay').hidden=true; previousFocus?.focus({preventScroll:true}); }
+  function renderClaim() {
+    const content=$('claim-content'); content.replaceChildren();
+    if (state.owner==='bound') {
+      content.innerHTML='<div class="success-mark" aria-hidden="true">✓</div><p style="text-align:center">手机已完成绑定。主机与相机仍按各自链路状态显示。</p><button type="button" class="button primary" data-claim-close>返回控制台</button>';
+      $('claim-title').textContent='设备已绑定'; return;
+    }
+    $('claim-title').textContent='用手机认领设备';
+    content.innerHTML='<p>在 Maker 的“设备”中扫码或输入 PIN，再核对这台设备的名称。</p><div class="qr-placeholder"><svg viewBox="0 0 60 60" role="img" aria-label="二维码占位示意，不可扫描"><path fill-rule="evenodd" d="M5 5h20v20H5zM10 10v10h10V10zM35 5h20v20H35zM40 10v10h10V10zM5 35h20v20H5zM10 40v10h10V40z"/><path d="M35 35h8v8h-8zM47 35h8v8h-8zM35 47h8v8h-8zM47 47h8v8h-8z"/></svg><span>二维码预留 · 不可扫描</span></div><div class="pin-label">演示 PIN</div><output class="pin" id="claim-pin">731208</output><div class="expiry" id="claim-expiry"></div><div class="claim-name"><span>设备名称</span><b id="claim-device-name"></b></div><p class="claim-note">仅为待接入流程预演。真实 QR／PIN 由 Cloud 签发。</p><button type="button" class="button" id="renew-pin" hidden>重新上报注册</button>';
+    $('claim-device-name').textContent=$('device-name').value.trim()||'Cavo Virtual A'; updateExpiry();
+  }
+  function updateExpiry() {
+    if (!$('claim-expiry')) return;
+    const left=Math.max(0,Math.ceil(((state.claim?.expires||0)-Date.now())/1000));
+    $('claim-pin').textContent=left?'731208':'已过期';
+    $('claim-expiry').textContent=left?`本地演示有效期 ${Math.floor(left/60)}:${String(left%60).padStart(2,'0')} · 等待手机绑定`:'当前演示 PIN 已失效，请重新注册。';
+    $('renew-pin').hidden=left>0;
+  }
+  function accept(kind) {
+    if (pending) return;
+    pending={kind,at:performance.now()+160,accepted:false};
+    tell(`${{home:'回零',download:'下载',load:'装载',start:'启动',stop:'停止'}[kind]}请求已发送 · 本地演示`); render();
+  }
+  function applyAccepted(kind,now) {
+    state.seq++;
+    if(kind==='home') { state.homing='homing'; state.homeAt=now; state.homeFrom={...state.position}; }
+    if(kind==='download')state.job={phase:'downloading',percent:0,id:`demo-job-${state.seq}`,at:now};
+    if(kind==='load'){state.job.phase='loading';state.job.at=now;}
+    if(kind==='start'){
+      state.job.phase='running';state.job.percent=0;state.job.at=now;state.job.segment=0;
+      state.job.plan=[[state.position.x,state.position.y,state.position.z],...points];
+      state.job.lengths=state.job.plan.slice(1).map((point,i)=>Math.hypot(...point.map((v,axis)=>v-state.job.plan[i][axis])));
+      state.job.total=state.job.lengths.reduce((sum,value)=>sum+value,0);
+    }
+    if(kind==='stop'){state.job.phase='cancelled';}
+    tell(`设备模拟状态：${kind==='home'?'homing':state.job.phase} · 与请求受理分开展示`);render();
+  }
+  function stopJog() { if(!activeJog)return;activeJog=null;state.seq++;tell('点动已停止 · 本地模拟');render(); }
+  function beginJog(button) {
+    if(button.disabled||activeJog)return;
+    activeJog={axis:button.dataset.axis,dir:Number(button.dataset.dir),button};
+    tell(`${activeJog.axis.toUpperCase()} 轴点动中 · 松开停止 · 本地模拟`);render();
+  }
+  function tick(now) {
+    const delta=Math.min((now-lastTick)/1000,.1);lastTick=now;
+    if(pending&&now>=pending.at) {
+      if(!pending.accepted){pending.accepted=true;pending.at=now+260;tell('ACK 已受理 · 等待设备模拟状态，尚未完成');}
+      else{const kind=pending.kind;pending=null;applyAccepted(kind,now);}
+    }
+    if(activeJog&&state.main){const axis=activeJog.axis;const limit=axis==='z'?80:400;state.position[axis]=Math.max(0,Math.min(limit,state.position[axis]+activeJog.dir*Number($('feed').value)/60*delta));positionRender();}
+    if(state.homing==='homing') {
+      const p=Math.min((now-state.homeAt)/500,1);
+      for(const axis of ['x','y','z'])state.position[axis]=state.homeFrom[axis]*(1-p);
+      positionRender();
+      if(p===1){state.homing='homed';state.seq++;tell('模拟回零完成 · 不代表物理限位确认');render();}
+    }
+    const job=state.job;
+    if(job.phase==='downloading'){job.percent=Math.min((now-job.at)/1600*100,100);if(job.percent===100){job.phase='downloaded';state.seq++;tell('设备模拟状态：已下载，等待装载');}render();}
+    if(job.phase==='loading'&&now-job.at>=650){job.phase='loaded';state.seq++;tell('设备模拟状态：已装载，等待启动');render();}
+    if(job.phase==='running') {
+      const traveled=Math.min((now-job.at)/1000*12*5,job.total),progress=traveled/job.total;
+      let segment=0,offset=traveled;
+      while(segment<job.lengths.length-1&&offset>=job.lengths[segment]){offset-=job.lengths[segment];segment++;}
+      const fraction=job.lengths[segment]?Math.min(offset/job.lengths[segment],1):1;
+      const from=job.plan[segment],to=job.plan[segment+1];job.percent=progress*100;job.segment=segment+1;
+      for(const [i,axis] of ['x','y','z'].entries())state.position[axis]=from[i]+(to[i]-from[i])*fraction;
+      if(progress===1){job.phase='finished';state.seq++;tell('本地模拟完成 · 未执行真实加工');}render();
+    }
+    requestAnimationFrame(tick);
+  }
+  for(let i=0;i<=400;i+=100){const ns='http://www.w3.org/2000/svg';for(const [x,y,value] of [[i,413,i],[-22,400-i,i]]){const text=document.createElementNS(ns,'text');text.setAttribute('x',x);text.setAttribute('y',y);text.textContent=value;$('ticks').append(text);}}
+  for(const kind of ['download','load','start','stop','home'])$(kind).addEventListener('click',()=>accept(kind));
+  $('feed').addEventListener('input',()=>{$('feed-label').textContent=`${$('feed').value} mm/min`;});
+  for(const button of document.querySelectorAll('.jog-key')) {
+    button.addEventListener('pointerdown',event=>{if(event.button!==0||button.disabled)return;event.preventDefault();button.setPointerCapture(event.pointerId);beginJog(button);});
+    button.addEventListener('lostpointercapture',stopJog);
+    button.addEventListener('keydown',event=>{if(![' ','Enter'].includes(event.key)||event.repeat)return;event.preventDefault();beginJog(button);});
+    button.addEventListener('keyup',event=>{if([' ','Enter'].includes(event.key)){event.preventDefault();stopJog();}});
+  }
+  for(const type of ['pointerup','pointercancel','blur'])window.addEventListener(type,stopJog);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)stopJog();});
+  $('register').addEventListener('click',()=>{
+    if(state.registration==='pending'&&state.claim?.expires>Date.now()){openClaim();return;}
+    state.registration='requesting';state.claim=null;tell('注册请求已发起 · 契约预演，请在外部注入注册响应');$('demo-events').open=true;render();
+  });
+  $('device-name').addEventListener('change',()=>{const name=$('device-name').value.trim();$('device-name').value=name||'Cavo Virtual A';tell('设备名称已在当前样板更新 · 未上报云端');});
+  $('close-claim').onclick=closeClaim;
+  $('claim-overlay').addEventListener('click',event=>{if(event.target===$('claim-overlay')||event.target.closest('[data-claim-close]'))closeClaim();if(event.target.id==='renew-pin'){closeClaim();state.registration='none';state.claim=null;render();$('register').click();}});
+  document.addEventListener('keydown',event=>{
+    if(event.key==='Escape'){stopJog();if(!$('claim-overlay').hidden)closeClaim();}
+    if(event.key==='Tab'&&!$('claim-overlay').hidden){const buttons=[...$('claim-overlay').querySelectorAll('button:not([hidden])')];const first=buttons[0],last=buttons.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}}
+  });
+  document.querySelectorAll('[data-event]').forEach(button=>button.addEventListener('click',()=>{
+    const kind=button.dataset.event;
+    if(kind==='registered'&&state.registration==='requesting'){state.registration='pending';state.claim={expires:Date.now()+120000};tell('注入：注册成功，等待手机认领；主机未连接');render();openClaim();}
+    if(kind==='claimed'&&state.registration==='pending'&&state.claim?.expires>Date.now()){state.owner='bound';state.registration='claimed';state.claim=null;tell('注入：用户绑定成功；主机与相机仍未连接');renderClaim();}
+    if(kind==='main'){stopJog();pending=null;state.main=!state.main;if(!state.main){if(['downloading','loading','running'].includes(state.job.phase))state.job.phase='failed';if(state.homing==='homing')state.homing='failed';}tell(state.main?'注入：主机已连接，读取当前状态；不重放动作':'注入：主机断开，停止本地运动，不自动恢复作业');}
+    if(kind==='camera'){state.camera=!state.camera;tell('注入：相机'+(state.camera?'已连接':'已断开')+'；主机链路保持独立');}
+    if(kind==='expired'&&state.claim){state.claim.expires=Date.now()-1;tell('注入：PIN 已过期，不能完成绑定');updateExpiry();}
+    if(kind==='failed'){pending=null;stopJog();if(state.registration==='requesting'){state.registration='none';tell('注入：注册失败，可重新上报');}else if(state.homing==='homing'){state.homing='failed';tell('注入：回零失败，请重试模拟回零');}else if(['downloading','loading','running'].includes(state.job.phase)){state.job.phase='failed';tell('注入：设备动作失败，未产生完成状态');}else tell('当前没有进行中的动作');}
+    render();
+  }));
+  $('snapshot').onclick=()=>tell(`当前本地快照：主机${state.main?'连接':'断开'} / 相机${state.camera?'连接':'断开'} / ${homeNames[state.homing]} / ${phaseNames[state.job.phase]} / 序号 ${state.seq}`);
+  $('mode').onchange=styleTheme;$('palette').onchange=styleTheme;$('scene').onchange=reset;$('reset').onclick=reset;
+  setInterval(()=>{if(state.claim){updateExpiry();render();}},1000);
+  styleTheme();reset();requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
