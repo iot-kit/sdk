@@ -394,7 +394,9 @@ mod integration_tests {
 
     #[test]
     fn isolated_mqtt_and_websocket_share_c_runtime_state() {
-        let broker = MockMqttBroker::start("A", "A").unwrap();
+        let broker =
+            MockMqttBroker::start_for_devices("A", ["A".to_string(), "camera-A".to_string()])
+                .unwrap();
         let gcode_url = start_gcode_server(SAMPLE_GCODE);
         let (camera_upload_url, uploaded_camera) = start_camera_upload_server();
         let mut runtime = CRuntime::new("A", "boot-isolated-test", 1000.0).unwrap();
@@ -410,6 +412,9 @@ mod integration_tests {
         let mut device_transport =
             MqttTransport::new(MqttConfig::device("A", "127.0.0.1", broker.port()));
         device_transport.connect().unwrap();
+        let mut camera_transport =
+            MqttTransport::new(MqttConfig::device("camera-A", "127.0.0.1", broker.port()));
+        camera_transport.connect().unwrap();
         let listener = panel::http::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let panel_address = listener.local_addr().unwrap();
         let (commands, command_receiver) = panel::engine::channel();
@@ -419,7 +424,7 @@ mod integration_tests {
         thread::spawn(move || {
             panel::engine::run(
                 Some(device_transport),
-                None,
+                Some(camera_transport),
                 runtime,
                 "A".to_string(),
                 "camera-A".to_string(),
@@ -530,21 +535,6 @@ mod integration_tests {
         let after_stop = hub.snapshot();
         assert_eq!(after_stop.runtime["state"]["position"]["x"], stopped_x);
 
-        let home = ws_command(&mut ws, "home", "device.device.home", json!({}));
-        assert!(home["ok"].as_bool().unwrap());
-        assert_eq!(home["result"]["accepted"], "home");
-        let homing = read_ws_until(&mut ws, |message| {
-            message["type"] == "state" && message["state"]["position"]["homing"] == "homing"
-        });
-        assert_eq!(homing["state"]["position"]["simulated"], true);
-        let homed = read_ws_until(&mut ws, |message| {
-            message["type"] == "state" && message["state"]["position"]["homing"] == "homed"
-        });
-        assert_eq!(homed["state"]["position"]["x"], 0.0);
-        assert_eq!(homed["state"]["position"]["y"], 0.0);
-        assert_eq!(homed["state"]["position"]["z"], 0.0);
-        assert_eq!(homed["state"]["position"]["simulated"], true);
-
         ws_command(
             &mut ws,
             "download",
@@ -596,6 +586,21 @@ mod integration_tests {
             let mqtt = wait_app_job(&mut app, handle, |job| job["phase"] == phase);
             assert_same_job_commit(&browser, &mqtt);
         }
+
+        let home = ws_command(&mut ws, "home", "device.device.home", json!({}));
+        assert!(home["ok"].as_bool().unwrap());
+        assert_eq!(home["result"]["accepted"], "home");
+        let homing = read_ws_until(&mut ws, |message| {
+            message["type"] == "state" && message["state"]["position"]["homing"] == "homing"
+        });
+        assert_eq!(homing["state"]["position"]["simulated"], true);
+        let homed = read_ws_until(&mut ws, |message| {
+            message["type"] == "state" && message["state"]["position"]["homing"] == "homed"
+        });
+        assert_eq!(homed["state"]["position"]["x"], 0.0);
+        assert_eq!(homed["state"]["position"]["y"], 0.0);
+        assert_eq!(homed["state"]["position"]["z"], 0.0);
+        assert_eq!(homed["state"]["position"]["simulated"], true);
 
         let start = ws_command(
             &mut ws,

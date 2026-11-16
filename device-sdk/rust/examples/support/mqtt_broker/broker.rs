@@ -22,11 +22,19 @@ pub struct MockMqttBroker {
 }
 
 impl MockMqttBroker {
+    #[allow(dead_code)]
     pub fn start(app_id: impl Into<String>, device_id: impl Into<String>) -> io::Result<Self> {
+        Self::start_for_devices(app_id, [device_id.into()])
+    }
+
+    pub fn start_for_devices(
+        app_id: impl Into<String>,
+        device_ids: impl IntoIterator<Item = String>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
-        let state = Arc::new(BrokerState::new(app_id.into(), device_id.into()));
+        let state = Arc::new(BrokerState::new(app_id.into(), device_ids));
         let stop = Arc::new(AtomicBool::new(false));
 
         let accept_state = Arc::clone(&state);
@@ -58,16 +66,16 @@ impl Drop for MockMqttBroker {
 
 struct BrokerState {
     app_id: String,
-    device_id: String,
+    device_ids: BTreeSet<String>,
     clients: Mutex<Vec<Arc<Client>>>,
     next_packet_id: AtomicU16,
 }
 
 impl BrokerState {
-    fn new(app_id: String, device_id: String) -> Self {
+    fn new(app_id: String, device_ids: impl IntoIterator<Item = String>) -> Self {
         Self {
             app_id,
-            device_id,
+            device_ids: device_ids.into_iter().collect(),
             clients: Mutex::new(Vec::new()),
             next_packet_id: AtomicU16::new(1),
         }
@@ -81,13 +89,16 @@ impl BrokerState {
         lock(&self.clients).retain(|candidate| !ptr::eq(candidate.as_ref(), client.as_ref()));
     }
 
-    fn forward_topic(&self, topic: &str) -> Option<String> {
+    fn forward_topic(&self, topic: &str, payload: &[u8]) -> Option<String> {
         let parts: Vec<_> = topic.split('/').collect();
         match parts.as_slice() {
             ["app", app_id, "send"] if *app_id == self.app_id => {
-                Some(format!("iot/{}/down", self.device_id))
+                let device_id = frame_target_device_id(payload)?;
+                self.device_ids
+                    .contains(device_id)
+                    .then(|| format!("iot/{device_id}/down"))
             }
-            ["iot", device_id, "up"] if *device_id == self.device_id => {
+            ["iot", device_id, "up"] if self.device_ids.contains(*device_id) => {
                 Some(format!("app/{}/recv", self.app_id))
             }
             _ => None,
@@ -95,7 +106,7 @@ impl BrokerState {
     }
 
     fn route(&self, sender: &Arc<Client>, topic: &str, payload: &[u8]) {
-        let Some(destination) = self.forward_topic(topic) else {
+        let Some(destination) = self.forward_topic(topic, payload) else {
             return;
         };
         let recipients: Vec<_> = lock(&self.clients)
@@ -128,6 +139,41 @@ impl BrokerState {
             self.next_packet_id.store(2, Ordering::Relaxed);
         }
         candidate
+    }
+}
+
+fn frame_target_device_id(payload: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let marker = "\"target\":{\"role\":\"device\",\"id\":\"";
+    let target = text.split_once(marker)?.1;
+    target.split_once('"').map(|(device_id, _)| device_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_each_frame_to_its_target_device_topic() {
+        let state = BrokerState::new(
+            "desktop".to_string(),
+            ["A".to_string(), "camera-A".to_string()],
+        );
+        let main =
+            br#"{"source":{"role":"client","id":"desktop"},"target":{"role":"device","id":"A"}}"#;
+        let camera = br#"{"source":{"role":"client","id":"desktop"},"target":{"role":"device","id":"camera-A"}}"#;
+        assert_eq!(
+            state.forward_topic("app/desktop/send", main).as_deref(),
+            Some("iot/A/down")
+        );
+        assert_eq!(
+            state.forward_topic("app/desktop/send", camera).as_deref(),
+            Some("iot/camera-A/down")
+        );
+        assert_eq!(
+            state.forward_topic("iot/camera-A/up", camera).as_deref(),
+            Some("app/desktop/recv")
+        );
     }
 }
 

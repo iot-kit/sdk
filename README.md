@@ -101,6 +101,8 @@ loading -> loaded -> running -> finished`；不支持的模式（包括 `G91`）
 `failed`，不把 runtime 宣称为通用 G-code 解释器。详细边界见
 [`device-sdk/c/design.md`](device-sdk/c/design.md) 和
 [`runtime-contract.md`](device-sdk/rust/examples/support/panel/runtime-contract.md)。
+Desktop 的可执行作业编排、回零门控、断线终态未知规则和真实 fixture 见
+[`studio-job-execution-mvp`](docs/spec/studio-job-execution-mvp/README.md)。
 
 虚拟 camera 使用版本化 `device_rectified` JPEG 样本和固定像素到毫米矩阵。capture 依次
 进入 `capturing -> uploading`，Rust host 使用请求中原样保留的预签名 URL 与 headers 执行
