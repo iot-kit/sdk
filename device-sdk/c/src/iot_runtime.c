@@ -73,6 +73,7 @@ static bool handle_download(iot_device *device, const iot_frame *request,
     char url[2048];
     char escaped_url[3072];
     char result[3584];
+    observer target;
     if (device->phase == JOB_DOWNLOADING || device->phase == JOB_RUNNING ||
         device->phase == JOB_LOADING) {
         return iot_queue_error(device, request, "cannot download while job is active");
@@ -82,6 +83,11 @@ static bool handle_download(iot_device *device, const iot_frame *request,
         !iot_json_escape(url, escaped_url, sizeof(escaped_url))) {
         return iot_queue_error(device, request, "file_url is required");
     }
+    if (!iot_add_observer(device, request)) {
+        return iot_queue_error(device, request, "observer capacity reached");
+    }
+    (void)snprintf(target.role, sizeof(target.role), "%s", request->source_role);
+    (void)snprintf(target.id, sizeof(target.id), "%s", request->source_id);
     device->job_counter++;
     (void)snprintf(device->job_id, sizeof(device->job_id), "%s-job-%" PRIu64,
                    device->runtime_id, device->job_counter);
@@ -98,6 +104,7 @@ static bool handle_download(iot_device *device, const iot_frame *request,
                    escaped_url, device->job_id);
     if (!iot_queue_response(device, request, result) ||
         !iot_commit(device, true, false) ||
+        !iot_emit_to(device, &target, false, true) ||
         !queue_host_action(device, IOT_DEVICE_HOST_ACTION_DOWNLOAD, url)) {
         iot_set_error(error, IOT_DEVICE_STATUS_QUEUE_FULL,
                   "download output queue is full");

@@ -11,6 +11,16 @@ static void require(int condition, const char *message) {
     }
 }
 
+static size_t count_occurrences(const char *text, const char *needle) {
+    size_t count = 0;
+    size_t length = strlen(needle);
+    while ((text = strstr(text, needle)) != NULL) {
+        count++;
+        text += length;
+    }
+    return count;
+}
+
 static void feed_source_target(iot_device *device, const char *source_id,
                                const char *target_id, uint64_t request_id,
                                const char *method, const char *params) {
@@ -123,11 +133,53 @@ int main(int argc, char **argv) {
         "G0 X0 Y0\n";
     iot_device_error error;
     iot_device_host_action action;
+    iot_device *device;
+    iot_device *download_observer_device;
     uint8_t *maker_sample;
     size_t maker_sample_length;
     require(argc == 2, "maker sample path argument");
     maker_sample = read_file(argv[1], &maker_sample_length);
-    iot_device *device = iot_device_new(
+
+    download_observer_device = iot_device_new(
+        "{\"device_id\":\"isolated-device\","
+        "\"runtime_id\":\"boot-download-observer\",\"time_scale\":100}",
+        &error);
+    require(download_observer_device != NULL,
+            "download observer device creation");
+    feed_source_target(download_observer_device, "download-only-app",
+                       "isolated-device", 1, "device.job.download",
+                       "{\"file_url\":\"http://127.0.0.1/job.gcode\"}");
+    require(drain(download_observer_device, output, sizeof(output)) == 3,
+            "download registers source and returns complete state");
+    require(strstr(output, "device.job.state") != NULL &&
+                strstr(output, "device.jog.position") != NULL,
+            "download source receives job and position state without status");
+    require(strstr(output, "\"runtime_id\":\"boot-download-observer\"") !=
+                NULL,
+            "download state identifies the new runtime");
+    require(count_occurrences(
+                output,
+                "\"target\":{\"role\":\"client\","
+                "\"id\":\"download-only-app\"}") == 3,
+            "all download outputs return to the requesting source");
+    require(iot_device_poll_host_action(download_observer_device, &action,
+                                        &error),
+            "download observer host action");
+    require(iot_device_download_complete(download_observer_device,
+                                         "boot-download-observer-job-1",
+                                         &error),
+            "download observer completion");
+    require(drain(download_observer_device, output, sizeof(output)) == 2,
+            "download observer receives completion state and lifecycle");
+    require(strstr(output, "\"phase\":\"downloaded\"") != NULL &&
+                count_occurrences(
+                    output,
+                    "\"target\":{\"role\":\"client\","
+                    "\"id\":\"download-only-app\"}") == 2,
+            "download completion reaches the requesting source");
+    iot_device_free(download_observer_device);
+
+    device = iot_device_new(
         "{\"device_id\":\"isolated-device\","
         "\"runtime_id\":\"boot-test\",\"time_scale\":100}",
         &error);

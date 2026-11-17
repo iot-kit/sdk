@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iot_common::{MqttTransport, Transport};
 use iot_proto_core::{Addr, Frame, Kind};
@@ -24,6 +24,53 @@ const PANEL_CLIENT_ID: &str = "local-panel";
 struct SnapshotCursor {
     device_seq: u64,
     camera_seq: u64,
+}
+
+fn log_job_event(
+    level: &str,
+    event: &str,
+    runtime: &mut CRuntime,
+    job_id: Option<&str>,
+    request_id: Option<u64>,
+    details: Value,
+) {
+    let snapshot = runtime.snapshot().unwrap_or(Value::Null);
+    let job = snapshot.pointer("/state/job").unwrap_or(&Value::Null);
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    eprintln!(
+        "{}",
+        json!({
+            "timestamp_ms": timestamp_ms,
+            "level": level,
+            "component": "iot-panel",
+            "event": event,
+            "runtime_id": snapshot.get("runtime_id"),
+            "device_seq": snapshot.get("seq"),
+            "job_id": job_id.or_else(|| job.get("job_id").and_then(Value::as_str)),
+            "request_id": request_id,
+            "phase": job.get("phase"),
+            "details": details,
+        })
+    );
+}
+
+fn job_method(frame: &Frame) -> Option<&str> {
+    frame
+        .payload
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|method| {
+            matches!(
+                *method,
+                "device.job.download"
+                    | "device.job.load"
+                    | "device.job.start"
+                    | "device.job.cancel"
+            )
+        })
 }
 
 pub struct EngineCommand {
@@ -268,6 +315,22 @@ fn execute_command(
     let request_id = *next_request_id;
     *next_request_id = next_request_id.saturating_add(1);
     let is_camera = method.starts_with("device.camera.");
+    let traced_method = matches!(
+        method.as_str(),
+        "device.job.download" | "device.job.load" | "device.job.start" | "device.job.cancel"
+    )
+    .then(|| method.clone());
+    if let Some(traced_method) = traced_method.as_deref() {
+        log_job_event(
+            "info",
+            "job_command_received",
+            runtime,
+            None,
+            Some(request_id),
+            json!({"method": traced_method, "source": PANEL_CLIENT_ID}),
+        );
+    }
+    let before = *published;
     let frame = Frame::req(
         Addr::new("client", PANEL_CLIENT_ID),
         Addr::new("device", if is_camera { camera_id } else { device_id }),
@@ -294,6 +357,26 @@ fn execute_command(
         Ok(response) => response,
         Err(error) => return CommandResult::engine_error(id, error),
     };
+    if let Some(traced_method) = traced_method.as_deref() {
+        let accepted = response
+            .as_ref()
+            .and_then(|payload| payload.get("ok"))
+            .is_some();
+        let state_changed = *published != before;
+        log_job_event(
+            if accepted { "info" } else { "warn" },
+            "job_command_routed",
+            runtime,
+            None,
+            Some(request_id),
+            json!({
+                "method": traced_method,
+                "accepted": accepted,
+                "state_changed": state_changed,
+                "event_emitted": state_changed.then_some("device.job.state"),
+            }),
+        );
+    }
     let cursor = runtime
         .snapshot()
         .ok()
@@ -329,6 +412,20 @@ fn receive_mqtt(
         let Some(frame) = frame else {
             break;
         };
+        let traced_method = job_method(&frame).map(str::to_string);
+        let request_id = frame.request_id;
+        let source = frame.source.id.clone();
+        let before = *published;
+        if let Some(traced_method) = traced_method.as_deref() {
+            log_job_event(
+                "info",
+                "job_command_received",
+                runtime,
+                None,
+                request_id,
+                json!({"method": traced_method, "source": source}),
+            );
+        }
         runtime
             .feed_frame(&frame)
             .map_err(|error| format!("C runtime rejected MQTT frame: {error}"))?;
@@ -342,6 +439,21 @@ fn receive_mqtt(
             published,
             None,
         )?;
+        if let Some(traced_method) = traced_method.as_deref() {
+            let state_changed = *published != before;
+            log_job_event(
+                if state_changed { "info" } else { "warn" },
+                "job_command_routed",
+                runtime,
+                None,
+                request_id,
+                json!({
+                    "method": traced_method,
+                    "state_changed": state_changed,
+                    "event_emitted": state_changed.then_some("device.job.state"),
+                }),
+            );
+        }
     }
     loop {
         let frame = match camera_transport.as_mut() {
@@ -388,12 +500,37 @@ fn handle_host_actions(
             HostAction::Download { job_id, url } => {
                 downloads.clear();
                 *active_download = Some(job_id.clone());
+                log_job_event(
+                    "info",
+                    "job_download_started",
+                    runtime,
+                    Some(&job_id),
+                    None,
+                    json!({"host_action": "http_get", "url_logged": false}),
+                );
                 download::start(job_id, url, download_sender.clone());
             }
             HostAction::LoadGcode { job_id } => {
                 if let Some(bytes) = downloads.remove(&job_id) {
+                    let bytes_received = bytes.len();
+                    log_job_event(
+                        "info",
+                        "job_load_started",
+                        runtime,
+                        Some(&job_id),
+                        None,
+                        json!({"bytes_received": bytes_received}),
+                    );
                     runtime.load_gcode(&job_id, &bytes)?;
                 } else {
+                    log_job_event(
+                        "error",
+                        "job_load_failed",
+                        runtime,
+                        Some(&job_id),
+                        None,
+                        json!({"code": "download_buffer_unavailable"}),
+                    );
                     runtime.download_failed(&job_id, "downloaded G-code is unavailable")?;
                 }
                 flush_committed(
@@ -406,6 +543,22 @@ fn handle_host_actions(
                     published,
                     None,
                 )?;
+                let snapshot = runtime.snapshot()?;
+                let phase = snapshot
+                    .pointer("/state/job/phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                log_job_event(
+                    if phase == "loaded" { "info" } else { "error" },
+                    "job_load_parsed",
+                    runtime,
+                    Some(&job_id),
+                    None,
+                    json!({
+                        "parse_result": if phase == "loaded" { "ok" } else { "failed" },
+                        "event_emitted": "device.job.state",
+                    }),
+                );
             }
             HostAction::UploadCamera {
                 capture_id,
@@ -450,25 +603,79 @@ fn handle_download_event(
     published: &mut SnapshotCursor,
 ) -> Result<(), String> {
     let event_job = match &event {
-        DownloadEvent::Progress { job_id, .. }
+        DownloadEvent::HttpResponse { job_id, .. }
+        | DownloadEvent::Progress { job_id, .. }
         | DownloadEvent::Complete { job_id, .. }
         | DownloadEvent::Failed { job_id, .. } => job_id,
     };
     if active_download != Some(event_job.as_str()) {
         return Ok(());
     }
+    let mut completion_log = None::<(&str, &str, String, Value)>;
     match event {
+        DownloadEvent::HttpResponse {
+            job_id,
+            status,
+            bytes_total,
+            elapsed_ms,
+        } => {
+            log_job_event(
+                "info",
+                "job_download_http_response",
+                runtime,
+                Some(&job_id),
+                None,
+                json!({
+                    "status": status,
+                    "bytes_total": bytes_total,
+                    "elapsed_ms": elapsed_ms,
+                }),
+            );
+            return Ok(());
+        }
         DownloadEvent::Progress {
             job_id,
             bytes_received,
             bytes_total,
         } => runtime.download_progress(&job_id, bytes_received, bytes_total)?,
-        DownloadEvent::Complete { job_id, bytes } => {
+        DownloadEvent::Complete {
+            job_id,
+            bytes,
+            elapsed_ms,
+        } => {
+            let bytes_received = bytes.len();
             downloads.insert(job_id.clone(), bytes);
             runtime.download_complete(&job_id)?;
+            completion_log = Some((
+                "info",
+                "job_download_completed",
+                job_id,
+                json!({
+                    "bytes_received": bytes_received,
+                    "elapsed_ms": elapsed_ms,
+                    "event_emitted": "device.job.state",
+                }),
+            ));
         }
-        DownloadEvent::Failed { job_id, reason } => {
-            runtime.download_failed(&job_id, &reason)?;
+        DownloadEvent::Failed {
+            job_id,
+            code,
+            message,
+            status,
+            elapsed_ms,
+        } => {
+            runtime.download_failed(&job_id, message)?;
+            completion_log = Some((
+                "error",
+                "job_download_failed",
+                job_id,
+                json!({
+                    "code": code,
+                    "status": status,
+                    "elapsed_ms": elapsed_ms,
+                    "event_emitted": "device.job.state",
+                }),
+            ));
         }
     }
     flush_committed(
@@ -481,6 +688,9 @@ fn handle_download_event(
         published,
         None,
     )?;
+    if let Some((level, event, job_id, details)) = completion_log {
+        log_job_event(level, event, runtime, Some(&job_id), None, details);
+    }
     Ok(())
 }
 
