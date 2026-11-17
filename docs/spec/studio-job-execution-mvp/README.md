@@ -54,6 +54,7 @@ recovering
   -> awaiting_downloaded
   -> awaiting_loaded
   -> awaiting_homed
+  -> awaiting_start_confirmation
   -> awaiting_running
   -> running
   -> finished | failed | cancelled | terminal_unknown
@@ -95,7 +96,13 @@ The exact command/state sequence is:
    The `{accepted:"home"}` Response is not proof of home. Wait for a newer
    matching-runtime `device.jog.position` with `homing:"homed"`. Coordinates
    `(0,0,0)` alone are never proof of home.
-5. Start with the same job ID, exactly once:
+5. After the matching `homed` event, enter the host-only
+   `awaiting_start_confirmation` stage. Show an explicit confirmation that is
+   bound to the frozen runtime ID and job ID. Do not send any start request
+   while the dialog is pending. A disconnect, runtime change, job-ID change,
+   or non-loaded authoritative job phase invalidates the confirmation.
+6. Only after the user explicitly confirms, start with the same job ID,
+   exactly once:
 
    ```json
    {"method":"device.job.start","params":{"job_id":"boot-id-job-1"}}
@@ -103,7 +110,7 @@ The exact command/state sequence is:
 
    Wait for the matching authoritative `phase:"running"`, then render progress
    only from later matching `device.job.state` events.
-6. Finish only on matching `phase:"finished"`. Treat `failed` and `cancelled`
+7. Finish only on matching `phase:"finished"`. Treat `failed` and `cancelled`
    as visible terminal results and preserve their reason. Do not infer success
    from local elapsed time, progress 100, an ACK, or a closed connection.
 
@@ -141,14 +148,41 @@ Its remaining execution delta is:
    `(runtime_id, device_seq)` watermark.
 4. After matching `loaded`, issue home once and wait for `homed`; on `failed`,
    surface the reason and do not start.
-5. After matching `homed` while the guarded job is still loaded, issue guarded
-   start once.
-6. Keep an active dispatch unresolved across transport close and runtime
+5. After matching `homed` while the guarded job is still loaded, enter
+   `awaiting_start_confirmation`. Issue no device command until the user
+   confirms the exact runtime/job pair.
+6. After valid explicit confirmation, issue guarded start once.
+7. Keep an active dispatch unresolved across transport close and runtime
    recovery. Do not clear it or report completion without a device terminal.
 
 Tests should assert the exact outgoing sequence and parameters, reject stale
 job IDs, prove home ACK is insufficient, cover homing failure, and cover
-disconnect at home/start/running as terminal-unknown.
+disconnect at home/confirmation/start/running as terminal-unknown. Tests must
+also prove that time passing and repeated `homed` events do not send start
+before confirmation.
+
+## Progress projection
+
+Desktop and the local device panel render only device-authoritative progress:
+
+- `downloading` uses the reported determinate percentage when content length is
+  known, otherwise the reported indeterminate byte count.
+- `loading`, `loaded`, `homing`, and `homed` show their real phase/state without
+  inventing a numeric percentage.
+- `running` uses only `device.job.state.progress`; `finished` is shown only from
+  the authoritative terminal phase.
+
+The panel is a local device control/status surface backed by the same C runtime.
+It observes Desktop-issued MQTT commands and state transitions; it does not
+reimplement an App SDK or maintain a second job timeline.
+
+## Optional camera handle
+
+The executable job chain requires only the main target. An app-ffi owner may
+connect only `{role:"device", id:"A"}` and run status/download/load/home/start.
+The camera handle is optional and gates only capture functionality. This is
+required for the Cloud registration path that currently provisions a main
+principal but no camera principal.
 
 ## Native configuration shape
 
