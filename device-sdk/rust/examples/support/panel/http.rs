@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
+use super::claim_qr;
 use super::engine::{CommandResult, EngineCommand};
 use super::html;
 use super::model::{runtime_message, PanelHub};
@@ -112,6 +113,10 @@ fn serve_websocket(
         loop {
             match updates.try_recv() {
                 Ok(update) => {
+                    if update["type"] == "panel" {
+                        send_json(&mut socket, &update)?;
+                        continue;
+                    }
                     let seq = update["seq"].as_u64().unwrap_or(0);
                     let camera_seq = update["camera_seq"].as_u64().unwrap_or(0);
                     if seq > last_seq || camera_seq > last_camera_seq {
@@ -254,6 +259,16 @@ fn route_http(
             let body = serde_json::to_vec(&hub.snapshot())
                 .map_err(|error| HttpError::new(500, error.to_string()))?;
             write_response(stream, 200, "application/json; charset=utf-8", &body)
+        }
+        ("GET", "/api/claim-qr.svg") => {
+            let snapshot = hub.snapshot();
+            let claim = snapshot
+                .claim
+                .as_ref()
+                .ok_or_else(|| HttpError::new(404, "no active claim code"))?;
+            let body =
+                claim_qr::render_svg(&claim.qr_uri).map_err(|error| HttpError::new(500, error))?;
+            write_response(stream, 200, "image/svg+xml; charset=utf-8", &body)
         }
         ("POST", "/api/command") => {
             require_json_content_type(&request)?;
@@ -460,7 +475,7 @@ mod tests {
     use std::net::TcpStream;
 
     use super::*;
-    use crate::panel::model::PanelSnapshot;
+    use crate::panel::model::{ClaimDisplay, PanelSnapshot};
 
     #[test]
     fn websocket_command_contract_is_strict() {
@@ -514,5 +529,47 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("\"accepted\":\"register\""));
         assert!(!response.contains("secret"));
+    }
+
+    #[test]
+    fn claim_qr_endpoint_renders_the_frozen_uri_without_plaintext_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (commands, _receiver) = super::super::engine::channel();
+        let mut snapshot = PanelSnapshot::onboarding(
+            "virtual-test".to_string(),
+            "Virtual Device".to_string(),
+            json!({
+                "runtime_id": "boot-test",
+                "seq": 0,
+                "camera_seq": 0,
+                "state": {}
+            }),
+        );
+        snapshot.claim = Some(ClaimDisplay {
+            state: "unclaimed".to_string(),
+            token: "short-lived-token".to_string(),
+            pin: "12345678".to_string(),
+            expires_at: "2026-11-18T12:00:00Z".to_string(),
+            qr_uri: "cavo://device-claim/v1?claim_token=short-lived-token".to_string(),
+        });
+        let hub = Arc::new(PanelHub::new(snapshot));
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection(stream, commands, hub, None);
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(
+                b"GET /api/claim-qr.svg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.contains("Content-Type: image/svg+xml"));
+        assert!(response.contains("<svg"));
+        assert!(!response.contains("short-lived-token"));
     }
 }

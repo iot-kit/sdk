@@ -43,6 +43,7 @@ pub struct ClaimDisplay {
     pub token: String,
     pub pin: String,
     pub expires_at: String,
+    pub qr_uri: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -159,6 +160,7 @@ impl PanelHub {
         let mut inner = lock(&self.inner);
         inner.snapshot.connection_status = "connected".to_string();
         inner.snapshot.last_error = None;
+        publish_panel(&mut inner);
     }
 
     pub fn set_onboarded(
@@ -184,6 +186,18 @@ impl PanelHub {
             inner.snapshot.claim = None;
         }
         inner.snapshot.last_error = None;
+        publish_panel(&mut inner);
+    }
+
+    pub fn set_claim_state(&self, claim_state: &str, claim: Option<ClaimDisplay>) {
+        let mut inner = lock(&self.inner);
+        let claim = if claim_state == "ready" { None } else { claim };
+        if inner.snapshot.claim_state == claim_state && inner.snapshot.claim == claim {
+            return;
+        }
+        inner.snapshot.claim_state = claim_state.to_string();
+        inner.snapshot.claim = claim;
+        publish_panel(&mut inner);
     }
 
     pub fn presence_ok(&self, session_epoch: i64, seq: i64, last_seen: String) {
@@ -195,6 +209,7 @@ impl PanelHub {
             last_seen: Some(last_seen),
             error: None,
         });
+        publish_panel(&mut inner);
     }
 
     pub fn presence_error(&self, session_epoch: Option<i64>, message: impl Into<String>) {
@@ -212,6 +227,7 @@ impl PanelHub {
             last_seen: None,
             error: Some(message.into()),
         });
+        publish_panel(&mut inner);
     }
 
     pub fn publish_runtime(&self, runtime: Value) {
@@ -262,6 +278,17 @@ fn trim_events(events: &mut Vec<LogEvent>) {
     if overflow > 0 {
         events.drain(0..overflow);
     }
+}
+
+fn publish_panel(inner: &mut HubState) {
+    let message = json!({
+        "v": 1,
+        "type": "panel",
+        "panel": &inner.snapshot,
+    });
+    inner
+        .subscribers
+        .retain(|subscriber| subscriber.try_send(message.clone()).is_ok());
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -333,5 +360,20 @@ mod tests {
             updates.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn authoritative_claim_changes_are_pushed_as_panel_metadata() {
+        let hub = PanelHub::new(PanelSnapshot::onboarding(
+            "virtual-test".to_string(),
+            "Virtual Device".to_string(),
+            runtime(1),
+        ));
+        let (_, updates) = hub.subscribe_snapshot();
+        hub.set_claim_state("ready", None);
+        let message = updates.recv().unwrap();
+        assert_eq!(message["type"], "panel");
+        assert_eq!(message["panel"]["claim_state"], "ready");
+        assert!(message["panel"]["claim"].is_null());
     }
 }

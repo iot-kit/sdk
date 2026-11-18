@@ -30,11 +30,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iot_common::{MqttConfig, MqttTransport, Transport};
 use panel::c_runtime::CRuntime;
+use panel::claim_qr;
 use panel::engine::MqttActivation;
 use panel::model::{ClaimDisplay, PanelHub, PanelSnapshot};
-use panel::onboarding::{
-    DeviceIdentity, DeviceSession, OnboardedDevice, OnboardingClient, RuntimeOnboarding,
-};
+use panel::onboarding::{DeviceSession, OnboardedDevice, RuntimeOnboarding};
 use panel::settings::{
     preprovisioned_camera_id, preprovisioned_device_id, BrokerEndpoint, PanelMode, PanelSettings,
 };
@@ -100,7 +99,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 cloud_url,
                 identity_path,
             } => {
-                let manager = RuntimeOnboarding::new(
+                let mut manager = RuntimeOnboarding::new(
                     cloud_url,
                     identity_path,
                     &device_name,
@@ -172,12 +171,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let (activation_sender, activation_receiver) = panel::engine::activation_channel();
     let presence_generation = Arc::new(AtomicU64::new(0));
     if let (Some(manager), Some(device)) = (onboarding.as_ref(), active_onboarding) {
-        let manager = lock(manager);
         start_presence_worker(
-            manager.client(),
-            device.identity,
+            Arc::clone(manager),
             device.session,
-            manager.boot_id().to_string(),
             Arc::clone(&hub),
             Arc::clone(&presence_generation),
             Arc::clone(&mqtt_connected),
@@ -251,15 +247,30 @@ fn onboarding_transport(device: &OnboardedDevice) -> Result<MqttTransport, Strin
 fn update_onboarding_snapshot(hub: &PanelHub, device: &OnboardedDevice) {
     hub.set_onboarded(
         device.broker.endpoint.clone(),
-        device.claim_state,
-        device.claim.as_ref().map(|claim| ClaimDisplay {
-            state: device.claim_state.to_string(),
-            token: claim.token.clone(),
-            pin: claim.pin.clone(),
-            expires_at: claim.expires_at.clone(),
-        }),
+        &device.claim_state,
+        claim_display(
+            &device.identity.device_id,
+            &device.cloud_origin,
+            &device.claim_state,
+            device.claim.as_ref(),
+        ),
         device.session.session_epoch,
     );
+}
+
+fn claim_display(
+    device_id: &str,
+    cloud_origin: &str,
+    claim_state: &str,
+    claim: Option<&panel::onboarding::ClaimCode>,
+) -> Option<ClaimDisplay> {
+    claim.map(|claim| ClaimDisplay {
+        state: claim_state.to_string(),
+        token: claim.token.clone(),
+        pin: claim.pin.clone(),
+        expires_at: claim.expires_at.clone(),
+        qr_uri: claim_qr::claim_uri(cloud_origin, device_id, claim),
+    })
 }
 
 fn registration_handler(
@@ -270,8 +281,8 @@ fn registration_handler(
     mqtt_connected: Arc<AtomicBool>,
 ) -> panel::http::RegistrationHandler {
     Arc::new(move || {
-        let mut manager = lock(&manager);
-        let device = manager.register().map_err(|error| error.to_string())?;
+        let mut guard = lock(&manager);
+        let device = guard.register().map_err(|error| error.to_string())?;
         if !mqtt_connected.load(Ordering::SeqCst) {
             let transport = onboarding_transport(&device)?;
             let (reply, receiver) = mpsc::channel();
@@ -284,14 +295,10 @@ fn registration_handler(
         }
         update_onboarding_snapshot(&hub, &device);
         hub.set_connected();
-        let client = manager.client();
-        let boot_id = manager.boot_id().to_string();
-        drop(manager);
+        drop(guard);
         start_presence_worker(
-            client,
-            device.identity.clone(),
+            Arc::clone(&manager),
             device.session.clone(),
-            boot_id,
             Arc::clone(&hub),
             Arc::clone(&presence_generation),
             Arc::clone(&mqtt_connected),
@@ -311,16 +318,22 @@ fn registration_handler(
 }
 
 fn start_presence_worker(
-    client: OnboardingClient,
-    identity: DeviceIdentity,
+    manager: Arc<Mutex<RuntimeOnboarding>>,
     mut session: DeviceSession,
-    boot_id: String,
     hub: Arc<PanelHub>,
     generation_counter: Arc<AtomicU64>,
     mqtt_connected: Arc<AtomicBool>,
 ) {
     let generation = generation_counter.fetch_add(1, Ordering::SeqCst) + 1;
     thread::spawn(move || {
+        let (client, identity, boot_id) = {
+            let manager = lock(&manager);
+            (
+                manager.client(),
+                manager.identity().clone(),
+                manager.boot_id().to_string(),
+            )
+        };
         let mut seq = 0_i64;
         loop {
             if generation_counter.load(Ordering::SeqCst) != generation {
@@ -337,10 +350,52 @@ fn start_presence_worker(
             seq = seq.saturating_add(1);
             let state: Value = hub.snapshot().runtime;
             match client.report_presence(&identity, &session, &boot_id, seq, &state) {
-                Ok(result) => hub.presence_ok(result.session_epoch, result.seq, result.last_seen),
+                Ok(result) => {
+                    let claim = lock(&manager)
+                        .apply_claim_state(&result.claim_state, result.claim_expires_at.as_deref());
+                    match claim {
+                        Ok(claim) => {
+                            hub.set_claim_state(
+                                &result.claim_state,
+                                claim_display(
+                                    &identity.device_id,
+                                    client.cloud_origin(),
+                                    &result.claim_state,
+                                    claim.as_ref(),
+                                ),
+                            );
+                            hub.presence_ok(result.session_epoch, result.seq, result.last_seen);
+                        }
+                        Err(error) => {
+                            hub.presence_error(Some(session.session_epoch), error.to_string())
+                        }
+                    }
+                }
                 Err(error) if error.is_unauthenticated() => {
                     match client.open_session(&identity, &boot_id) {
                         Ok(new_session) => {
+                            match lock(&manager).apply_claim_state(
+                                &new_session.claim_state,
+                                new_session.claim_expires_at.as_deref(),
+                            ) {
+                                Ok(claim) => hub.set_claim_state(
+                                    &new_session.claim_state,
+                                    claim_display(
+                                        &identity.device_id,
+                                        client.cloud_origin(),
+                                        &new_session.claim_state,
+                                        claim.as_ref(),
+                                    ),
+                                ),
+                                Err(error) => {
+                                    hub.presence_error(
+                                        Some(session.session_epoch),
+                                        error.to_string(),
+                                    );
+                                    thread::sleep(Duration::from_secs(15));
+                                    continue;
+                                }
+                            }
                             session = new_session;
                             seq = 0;
                             continue;

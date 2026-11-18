@@ -91,9 +91,10 @@ curl -s -X POST http://127.0.0.1:8787/api/register \
 
 `GET /api/state` 还暴露设备显示名、`simulated=true`、provisioning/registration/claim、
 camera MQTT capability、session/presence 和当前真实支持的方法列表。注册响应的 token/PIN/
-expiry 只投影到 loopback API 供 UI 展示，不包含长期 secret。真实 Cloud 契约没有 QR URI、
-`claim_id`、poll token 或 credential envelope，runtime 不另造这些字段。预置 principal 仍不
-冒充首次注册，模拟回零也不冒充物理限位确认。
+expiry 只投影到 loopback API 供 UI 展示，不包含长期 secret；`GET /api/claim-qr.svg` 使用
+锁定的 `qrcode 0.14.1` 编码冻结的 `cavo://device-claim/v1` envelope。session/presence 返回的
+`claim_state` 是绑定事实源，`ready` 后 runtime 会清除已落盘的短期 claim code；不根据本地
+code 是否存在猜测绑定。预置 principal 仍不冒充首次注册，模拟回零也不冒充物理限位确认。
 
 C runtime 会从预签名 URL 流式下载真实 HTTP(S) 字节，再解析受限的标准 G-code
 子集并按同一单调时钟模拟加工。完整阶段为 `empty -> downloading -> downloaded ->

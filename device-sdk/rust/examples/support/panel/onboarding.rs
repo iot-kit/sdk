@@ -82,6 +82,8 @@ pub struct DeviceSession {
     pub session_token: String,
     pub session_epoch: i64,
     pub expires_at: String,
+    pub claim_state: String,
+    pub claim_expires_at: Option<String>,
 }
 
 impl fmt::Debug for DeviceSession {
@@ -93,6 +95,8 @@ impl fmt::Debug for DeviceSession {
             .field("session_token", &"[REDACTED]")
             .field("session_epoch", &self.session_epoch)
             .field("expires_at", &self.expires_at)
+            .field("claim_state", &self.claim_state)
+            .field("claim_expires_at", &self.claim_expires_at)
             .finish()
     }
 }
@@ -104,6 +108,8 @@ pub struct PresenceResult {
     pub session_epoch: i64,
     pub seq: i64,
     pub last_seen: String,
+    pub claim_state: String,
+    pub claim_expires_at: Option<String>,
 }
 
 #[derive(Clone)]
@@ -111,7 +117,8 @@ pub struct OnboardedDevice {
     pub identity: DeviceIdentity,
     pub broker: BrokerAccess,
     pub claim: Option<ClaimCode>,
-    pub claim_state: &'static str,
+    pub claim_state: String,
+    pub cloud_origin: String,
     pub session: DeviceSession,
 }
 
@@ -169,6 +176,10 @@ impl OnboardingClient {
         }
     }
 
+    pub fn cloud_origin(&self) -> &str {
+        &self.base_url
+    }
+
     pub fn open_session(
         &self,
         identity: &DeviceIdentity,
@@ -187,6 +198,7 @@ impl OnboardingClient {
             || result.session_token.trim().is_empty()
             || result.session_epoch <= 0
             || result.expires_at.trim().is_empty()
+            || !valid_claim_status(&result.claim_state, result.claim_expires_at.as_deref())
         {
             return Err(OnboardingError::Message(
                 "onboarding API returned an invalid device session".to_string(),
@@ -219,7 +231,11 @@ impl OnboardingClient {
                 "state": state,
             }),
         )?;
-        if !result.accepted || result.session_epoch != session.session_epoch || result.seq != seq {
+        if !result.accepted
+            || result.session_epoch != session.session_epoch
+            || result.seq != seq
+            || !valid_claim_status(&result.claim_state, result.claim_expires_at.as_deref())
+        {
             return Err(OnboardingError::Message(
                 "onboarding API returned an inconsistent presence acknowledgement".to_string(),
             ));
@@ -309,27 +325,31 @@ impl RuntimeOnboarding {
         &self.identity.device_name
     }
 
-    pub fn resume(&self) -> Result<Option<OnboardedDevice>, OnboardingError> {
+    pub fn identity(&self) -> &DeviceIdentity {
+        &self.identity
+    }
+
+    pub fn resume(&mut self) -> Result<Option<OnboardedDevice>, OnboardingError> {
         let Some(registration) = self.identity.registration.as_ref() else {
             return Ok(None);
         };
         validate_broker(&self.identity.device_id, &registration.broker)?;
+        let broker = registration.broker.clone();
         let session = self.client.open_session(&self.identity, &self.boot_id)?;
+        let claim_state = session.claim_state.clone();
+        let claim = self.apply_claim_state(&claim_state, session.claim_expires_at.as_deref())?;
         Ok(Some(OnboardedDevice {
             identity: self.identity.clone(),
-            broker: registration.broker.clone(),
-            claim: registration.claim.clone(),
-            claim_state: if registration.claim.is_some() {
-                "unclaimed"
-            } else {
-                "ready"
-            },
+            broker,
+            claim,
+            claim_state,
+            cloud_origin: self.client.cloud_origin().to_string(),
             session,
         }))
     }
 
     pub fn register(&mut self) -> Result<OnboardedDevice, OnboardingError> {
-        let (broker, claim, claim_state) = match self.client.register(&self.identity) {
+        let broker = match self.client.register(&self.identity) {
             Ok(result) => {
                 validate_registration(&self.identity, &result)?;
                 self.identity.registration = Some(StoredRegistration {
@@ -337,31 +357,67 @@ impl RuntimeOnboarding {
                     claim: Some(result.claim.clone()),
                 });
                 self.identity.save(&self.identity_path)?;
-                (result.broker, Some(result.claim), "unclaimed")
+                result.broker
             }
             Err(error) if error.is_forbidden() => {
-                let registration = self.identity.registration.as_mut().ok_or_else(|| {
+                let registration = self.identity.registration.as_ref().ok_or_else(|| {
                     OnboardingError::Message(
                         "cloud reports an existing owner but no local broker registration is stored"
                             .to_string(),
                     )
                 })?;
-                registration.claim = None;
-                let broker = registration.broker.clone();
-                self.identity.save(&self.identity_path)?;
-                (broker, None, "ready")
+                registration.broker.clone()
             }
             Err(error) => return Err(error),
         };
         validate_broker(&self.identity.device_id, &broker)?;
         let session = self.client.open_session(&self.identity, &self.boot_id)?;
+        let claim_state = session.claim_state.clone();
+        let claim = self.apply_claim_state(&claim_state, session.claim_expires_at.as_deref())?;
         Ok(OnboardedDevice {
             identity: self.identity.clone(),
             broker,
             claim,
             claim_state,
+            cloud_origin: self.client.cloud_origin().to_string(),
             session,
         })
+    }
+
+    pub fn apply_claim_state(
+        &mut self,
+        claim_state: &str,
+        claim_expires_at: Option<&str>,
+    ) -> Result<Option<ClaimCode>, OnboardingError> {
+        if !valid_claim_status(claim_state, claim_expires_at) {
+            return Err(OnboardingError::Message(
+                "onboarding API returned an invalid claim state".to_string(),
+            ));
+        }
+        self.identity.registration.as_ref().ok_or_else(|| {
+            OnboardingError::Message("device has no stored registration".to_string())
+        })?;
+        let mut updated = self.identity.clone();
+        let registration = updated.registration.as_mut().unwrap();
+        match (claim_state, claim_expires_at, registration.claim.as_mut()) {
+            ("unclaimed", Some(expires_at), Some(claim)) => {
+                claim.expires_at = expires_at.to_string();
+            }
+            ("unclaimed", Some(_), None) => {}
+            ("unclaimed", None, _) | ("pending" | "ready", None, _) => {
+                registration.claim = None;
+            }
+            _ => unreachable!("claim status was validated before applying it"),
+        }
+        if updated != self.identity {
+            updated.save(&self.identity_path)?;
+            self.identity = updated;
+        }
+        Ok(self
+            .identity
+            .registration
+            .as_ref()
+            .and_then(|registration| registration.claim.clone()))
     }
 
     pub fn client(&self) -> OnboardingClient {
@@ -536,6 +592,12 @@ fn valid_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
+fn valid_claim_status(state: &str, expires_at: Option<&str>) -> bool {
+    matches!(state, "unclaimed" | "pending" | "ready")
+        && expires_at.is_none_or(|value| !value.trim().is_empty())
+        && (state == "unclaimed" || expires_at.is_none())
+}
+
 fn temporary_path(path: &Path) -> Result<PathBuf, OnboardingError> {
     let file_name = path
         .file_name()
@@ -665,13 +727,17 @@ mod tests {
                     "session_id": "session-id",
                     "session_token": "session-token",
                     "session_epoch": 3,
-                    "expires_at": "2026-11-14T12:00:00Z"
+                    "expires_at": "2026-11-14T12:00:00Z",
+                    "claim_state": "unclaimed",
+                    "claim_expires_at": "2026-11-13T12:10:00Z"
                 }),
                 serde_json::json!({
                     "accepted": true,
                     "session_epoch": 3,
                     "seq": 1,
-                    "last_seen": "2026-11-13T12:00:01Z"
+                    "last_seen": "2026-11-13T12:00:01Z",
+                    "claim_state": "unclaimed",
+                    "claim_expires_at": "2026-11-13T12:10:00Z"
                 }),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -771,7 +837,9 @@ mod tests {
                     "session_id": "session-1",
                     "session_token": "token-1",
                     "session_epoch": 1,
-                    "expires_at": "2026-11-14T12:00:00Z"
+                    "expires_at": "2026-11-14T12:00:00Z",
+                    "claim_state": "unclaimed",
+                    "claim_expires_at": "2026-11-13T12:10:00Z"
                 }),
             );
         });
@@ -798,7 +866,8 @@ mod tests {
                     "session_id": "session-2",
                     "session_token": "token-2",
                     "session_epoch": 2,
-                    "expires_at": "2026-11-14T13:00:00Z"
+                    "expires_at": "2026-11-14T13:00:00Z",
+                    "claim_state": "ready"
                 }),
             );
         });
@@ -813,8 +882,94 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(resumed.session.session_epoch, 2);
-        assert_eq!(resumed.claim_state, "unclaimed");
+        assert_eq!(resumed.claim_state, "ready");
+        assert!(resumed.claim.is_none());
+        let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(stored["registration"]["claim"].is_null());
         resume_server.join().unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn refreshing_claim_code_preserves_the_stable_device_identity() {
+        let path = temp_identity_path();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut first_identity = None::<(String, String)>;
+            for generation in 1..=2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (request_path, request) = read_json_request(&mut stream);
+                assert_eq!(request_path, "/v1/device-registrations");
+                let device_id = request["device_id"].as_str().unwrap().to_string();
+                let device_secret = request["device_secret"].as_str().unwrap().to_string();
+                if let Some((expected_id, expected_secret)) = first_identity.as_ref() {
+                    assert_eq!(&device_id, expected_id);
+                    assert_eq!(&device_secret, expected_secret);
+                } else {
+                    first_identity = Some((device_id.clone(), device_secret));
+                }
+                write_json_response(
+                    &mut stream,
+                    &serde_json::json!({
+                        "device_id": device_id,
+                        "device_name": request["device_name"],
+                        "provisioning_state": "ready",
+                        "broker": {
+                            "endpoint": "mqtt://127.0.0.1:1883",
+                            "username": format!("device:{device_id}"),
+                            "publish_topic": format!("iot/{device_id}/up"),
+                            "subscribe_topic": format!("iot/{device_id}/down")
+                        },
+                        "claim": {
+                            "token": format!("claim-token-{generation}"),
+                            "pin": format!("{generation:08}"),
+                            "expires_at": "2026-11-18T12:10:00Z"
+                        }
+                    }),
+                );
+                let (mut stream, _) = listener.accept().unwrap();
+                let (session_path, session) = read_json_request(&mut stream);
+                assert_eq!(session_path, "/v1/device-sessions");
+                write_json_response(
+                    &mut stream,
+                    &serde_json::json!({
+                        "device_id": session["device_id"],
+                        "session_id": format!("session-{generation}"),
+                        "session_token": format!("session-token-{generation}"),
+                        "session_epoch": generation,
+                        "expires_at": "2026-11-19T12:00:00Z",
+                        "claim_state": "unclaimed",
+                        "claim_expires_at": "2026-11-18T12:10:00Z"
+                    }),
+                );
+            }
+        });
+        let mut manager = RuntimeOnboarding::new(
+            format!("http://{address}"),
+            path.clone(),
+            "Virtual Device",
+            "boot-refresh".to_string(),
+        )
+        .unwrap();
+        let device_id = manager.device_id().to_string();
+        let secret = manager.identity.device_secret.clone();
+        let first = manager.register().unwrap();
+        let second = manager.register().unwrap();
+        assert_eq!(first.identity.device_id, device_id);
+        assert_eq!(second.identity.device_id, device_id);
+        assert_eq!(manager.identity.device_secret, secret);
+        assert_eq!(first.claim.unwrap().pin, "00000001");
+        assert_eq!(second.claim.unwrap().pin, "00000002");
+        assert!(manager
+            .apply_claim_state("unclaimed", None)
+            .unwrap()
+            .is_none());
+        assert!(manager
+            .apply_claim_state("pending", Some("2026-11-18T12:10:00Z"))
+            .is_err());
+        server.join().unwrap();
         fs::remove_file(&path).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
     }

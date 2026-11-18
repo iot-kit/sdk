@@ -123,10 +123,22 @@ seconds. Presence uses its own strictly increasing session sequence because a
 heartbeat must advance even when the C runtime state is unchanged. Session
 replacement resets only the presence sequence, not C `device_seq`.
 
-The Cloud response contains a token, PIN, and expiry. Those short-lived values
-are available only from the loopback diagnostic state for UI rendering. The
-Cloud contract has no canonical QR URI, `claim_id`, poll token, or credential
-envelope, so the device adapter does not invent them.
+The Cloud registration response contains a token, PIN, and expiry. Those
+short-lived values are available only from the loopback diagnostic state for
+UI rendering. The runtime encodes exactly
+`cavo://device-claim/v1?cloud=<encoded-origin>&device_id=<encoded-id>&claim_token=<encoded-token>&expires_at=<encoded-RFC3339>`
+and renders it through loopback-only `GET /api/claim-qr.svg`; the QR never
+contains the PIN, JWT, or a long-lived secret. Cloud does not return a
+`claim_id`, poll token, or credential envelope, so the adapter does not invent
+them.
+
+`claim_state` returned by authenticated device session and presence responses
+is authoritative. Optional `claim_expires_at` is valid only for `unclaimed`
+while Cloud retains a usable code. The runtime never infers ownership from MQTT
+connectivity or from whether a local claim code exists. It aligns the displayed
+expiry to Cloud and atomically removes an expired or consumed short-lived code;
+that state survives restart. Refreshing an unclaimed registration replaces only
+token/PIN/expiry and preserves the stable device ID and secret.
 
 ## WebSocket v1
 
@@ -154,7 +166,9 @@ The page renders these messages directly. It does not poll once per second or
 animate progress independently. `GET /api/state` remains a read-only diagnostic
 view of the same snapshot. `POST /api/register` accepts only `{}` and is present
 only in device-registration mode; it calls the local runtime adapter, never
-maker-cloud from browser code.
+maker-cloud from browser code. Authenticated session/presence changes are sent
+as `panel` metadata messages so ownership can update without polling or a
+second device state machine.
 
 ## Verification
 
