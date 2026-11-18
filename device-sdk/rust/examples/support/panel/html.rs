@@ -26,6 +26,7 @@ pub const PAGE: &str = r####"<!doctype html>
     <div class="connections"><div><b id="main-state"><i class="status-led"></i>连接中</b><small>主机链路</small></div><div><b id="camera-state"><i class="status-led"></i>状态未知</b><small>相机运行时</small></div></div>
     <button class="button" id="register" type="button" disabled>读取注册状态</button><div class="appearance-controls"><label class="sr-only" for="palette">主题色</label><select id="palette" aria-label="主题色"><option value="tiffany">蒂芙尼蓝 · 默认</option><option value="orange">亮暖橙</option><option value="apricot">透亮杏橙</option><option value="yellow">琥珀黄</option><option value="cabernet">赤霞珠红</option><option value="glacier">冰川蓝 · V1</option><option value="blue">清蓝</option><option value="teal">湖青</option><option value="green">松绿</option><option value="coral">莓红</option></select><button class="button quiet" id="theme" type="button" aria-label="切换为深色模式">深色</button></div>
   </header>
+  <output id="registration-feedback" role="status" aria-live="polite" hidden style="padding:12px 24px;overflow-wrap:anywhere"></output>
   <div class="binding-strip"><span>注册 <b id="registration">读取中</b></span><span>归属 <b id="ownership">读取中</b></span><span>在线 <b id="presence">读取中</b></span><span class="simulated" id="simulation">SIMULATED</span></div>
   <div class="workspace">
     <section class="machine-room" aria-label="设备工作区"><h2 class="section-heading">工作区 <small>400 × 400 mm · 运行时坐标</small></h2><div class="machine-stage"><div class="machine"><div class="machine-frame"></div><div class="camera-unit" id="camera-unit" data-online="false" aria-hidden="true"></div>
@@ -53,7 +54,7 @@ pub const PAGE: &str = r####"<!doctype html>
   const homeNames = {unknown:'未回零',homing:'回零中',homed:'已模拟回零',failed:'回零失败'};
   const cameraNames = {idle:'空闲',capturing:'拍摄中',uploading:'上传中',ready:'图像就绪',cancelled:'已取消',failed:'失败'};
   const palettes={"tiffany":{"light":{"button":"#81D8D0","onButton":"#173F3C","accent":"#146E69","tint":"#E5F7F4"},"dark":{"button":"#81D8D0","onButton":"#173F3C","accent":"#91E1D9","tint":"#203E3C"}},"orange":{"light":{"button":"#F28B61","onButton":"#252A26","accent":"#A8431B","tint":"#FFF0E8"},"dark":{"button":"#F28B61","onButton":"#252A26","accent":"#FFB58F","tint":"#483126"}},"apricot":{"light":{"button":"#F4A078","onButton":"#252A26","accent":"#994216","tint":"#FFF3E9"},"dark":{"button":"#F4A078","onButton":"#252A26","accent":"#FFD0B6","tint":"#443129"}},"yellow":{"light":{"button":"#E5BE3A","onButton":"#252A26","accent":"#786008","tint":"#FBF3D8"},"dark":{"button":"#E5BE3A","onButton":"#252A26","accent":"#EBD16C","tint":"#38321D"}},"cabernet":{"light":{"button":"#7A3B42","onButton":"#FFFFFF","accent":"#75313E","tint":"#F6ECEE"},"dark":{"button":"#D28D9A","onButton":"#2A171D","accent":"#E6ABB6","tint":"#3E2B30"}},"glacier":{"light":{"button":"#4A9DB0","onButton":"#04212A","accent":"#276678","tint":"rgba(74,157,176,.14)"},"dark":{"button":"#72D7FF","onButton":"#061016","accent":"#72D7FF","tint":"rgba(114,215,255,.14)"}},"blue":{"light":{"button":"#3366ee","onButton":"#FFFFFF","accent":"#3366ee","tint":"#edf2ff"},"dark":{"button":"#3366ee","onButton":"#FFFFFF","accent":"#8baaff","tint":"#2a3758"}},"teal":{"light":{"button":"#087e8b","onButton":"#FFFFFF","accent":"#087e8b","tint":"#e7f4f5"},"dark":{"button":"#087e8b","onButton":"#FFFFFF","accent":"#61c9d2","tint":"#213f46"}},"green":{"light":{"button":"#16784b","onButton":"#FFFFFF","accent":"#16784b","tint":"#eaf5ee"},"dark":{"button":"#16784b","onButton":"#FFFFFF","accent":"#72cda1","tint":"#263e32"}},"coral":{"light":{"button":"#c44458","onButton":"#FFFFFF","accent":"#c44458","tint":"#fceef1"},"dark":{"button":"#c44458","onButton":"#FFFFFF","accent":"#ff95a6","tint":"#492e38"}}};
-  let panel = null, runtime = null, ws = null, serial = 0, activeJog = null, retry = null, previousFocus = null;
+  let panel = null, runtime = null, ws = null, serial = 0, activeJog = null, retry = null, previousFocus = null, registrationBusy = false;
   const number = value => Number.isFinite(Number(value)) ? Number(value) : 0;
   const reasonText = reason => typeof reason === 'string' ? reason : reason?.message || reason?.kind || '';
   const supports = method => panel?.supported_methods?.includes(method) === true;
@@ -61,6 +62,7 @@ pub const PAGE: &str = r####"<!doctype html>
   const mainLive = () => socketLive() && panel?.connection_status === 'connected';
   function setLed(element, label, state) { const dot = document.createElement('i'); dot.className = `status-led ${state}`; dot.setAttribute('aria-hidden','true'); element.replaceChildren(dot, document.createTextNode(label)); }
   function tell(text) { $('command-status').textContent = text; }
+  function registrationFeedback(text) { const output = $('registration-feedback'); output.hidden = false; output.textContent = text; tell(text); }
   const appearanceKey = 'cavo-panel-appearance-v1';
   const appearance = {mode:'light',colors:{light:'tiffany',dark:'tiffany'}};
   let savedAppearance = null, legacyMode = null;
@@ -105,7 +107,8 @@ pub const PAGE: &str = r####"<!doctype html>
     $('presence').textContent = panel?.presence?.state || '未提供';
     $('simulation').textContent = `${panel?.simulated === true ? 'SIMULATED' : 'RUNTIME'} · ${runtime?.runtime_id || '等待运行时'}`;
     const register = $('register');
-    if (!panel) { register.textContent = '读取注册状态'; register.disabled = true; }
+    if (registrationBusy) { register.textContent = '正在注册…'; register.disabled = true; }
+    else if (!panel) { register.textContent = '读取注册状态'; register.disabled = true; }
     else if (!panel.claim_supported) { register.textContent = '预置模式'; register.disabled = true; }
     else if (panel.claim_state === 'ready') { register.textContent = '已绑定'; register.disabled = true; }
     else if (panel.claim_state === 'pending') { register.textContent = '正在建立授权'; register.disabled = true; }
@@ -171,12 +174,13 @@ pub const PAGE: &str = r####"<!doctype html>
   function beginJog(button) { if (button.disabled || activeJog) return; activeJog = {axis:button.dataset.axis,button}; send('device.jog.start', {axis:activeJog.axis,direction:button.dataset.direction,feedrate:Number($('feed').value)}); render(); }
   function guarded(method) { const jobId = runtime?.state?.job?.job_id; if (jobId) send(method, {job_id:jobId}); }
   async function registerDevice(forceRefresh = false) {
+    if (registrationBusy) return;
     if (panel?.claim && !forceRefresh) { openClaim(); return; }
     if (!panel?.claim_supported) return;
-    $('register').disabled = true; $('refresh-claim').disabled = true; tell('正在由本机运行时向 Cloud 注册');
-    try { const response = await fetch('/api/register',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}); const body = await response.json().catch(()=>({})); if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`); await refreshPanel(); tell('Cloud 注册响应已返回；主机与相机状态仍按各自来源显示'); if (panel?.claim) openClaim(); }
-    catch (error) { tell(`设备注册失败：${error.message}`); await refreshPanel(); }
-    finally { $('refresh-claim').disabled = false; }
+    registrationBusy = true; render(); $('refresh-claim').disabled = true; registrationFeedback('正在由本机运行时向 Cloud 注册，请稍候…');
+    try { const response = await fetch('/api/register',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(45000)}); const body = await response.json().catch(()=>({})); if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`); await refreshPanel(); registrationFeedback('Cloud 注册响应已返回；主机与相机状态仍按各自来源显示'); if (panel?.claim) openClaim(); }
+    catch (error) { registrationFeedback(error.name === 'TimeoutError' ? '注册请求等待超时；请先刷新状态确认结果，避免重复签发认领码。' : `设备注册失败：${error.message}`); await refreshPanel(); }
+    finally { registrationBusy = false; $('refresh-claim').disabled = false; render(); }
   }
   function openClaim() { if (!panel?.claim) return; previousFocus = document.activeElement; $('claim-qr').src = '/api/claim-qr.svg'; $('claim-pin').textContent = panel.claim.pin || '—'; $('claim-expiry').textContent = panel.claim.expires_at ? `有效期至 ${panel.claim.expires_at}` : 'Cloud 未提供有效期'; $('claim-device-id').textContent = panel.device_id; $('claim-device-name').textContent = panel.device_name || panel.device_id; $('claim-overlay').hidden = false; $('close-claim').focus(); }
   function closeClaim() { if ($('claim-overlay').hidden) return; $('claim-overlay').hidden = true; $('claim-qr').removeAttribute('src'); previousFocus?.focus({preventScroll:true}); previousFocus = null; }

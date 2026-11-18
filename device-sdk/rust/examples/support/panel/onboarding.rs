@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
@@ -445,12 +446,28 @@ impl DeviceIdentity {
                     .map_err(|_| {
                         OnboardingError::Message("cannot read the device identity file".to_string())
                     })?;
-                let identity: Self = serde_json::from_slice(&bytes).map_err(|_| {
+                let mut identity: Self = serde_json::from_slice(&bytes).map_err(|_| {
                     OnboardingError::Message(
                         "device identity file contains invalid JSON".to_string(),
                     )
                 })?;
                 identity.validate()?;
+                // Only unregistered legacy identities can change wire encoding safely.
+                // Registered credentials remain byte-for-byte unchanged for MQTT/session auth.
+                if identity.registration.is_none() && legacy_hex_secret(&identity.device_secret) {
+                    let secret_bytes: Vec<u8> = identity
+                        .device_secret
+                        .as_bytes()
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| {
+                            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
+                        })
+                        .collect();
+                    identity.device_secret = URL_SAFE_NO_PAD.encode(secret_bytes);
+                    identity.save(path)?;
+                }
                 Ok(identity)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -477,7 +494,7 @@ impl DeviceIdentity {
             version: IDENTITY_VERSION,
             device_id: format!("virtual-{}", hex(&id_bytes)),
             device_name: device_name.trim().to_string(),
-            device_secret: hex(&secret_bytes),
+            device_secret: URL_SAFE_NO_PAD.encode(secret_bytes),
             registration: None,
         };
         identity.validate()?;
@@ -539,11 +556,10 @@ impl DeviceIdentity {
             || self.device_name.trim().is_empty()
             || self.device_name.len() > 100
             || self.device_name.chars().any(char::is_control)
-            || self.device_secret.len() != 64
-            || !self
-                .device_secret
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
+            || !(legacy_hex_secret(&self.device_secret)
+                || URL_SAFE_NO_PAD
+                    .decode(&self.device_secret)
+                    .is_ok_and(|bytes| bytes.len() == 32))
         {
             return Err(OnboardingError::Message(
                 "device identity file failed validation".to_string(),
@@ -551,6 +567,10 @@ impl DeviceIdentity {
         }
         Ok(())
     }
+}
+
+fn legacy_hex_secret(secret: &str) -> bool {
+    secret.len() == 64 && secret.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn validate_registration(
@@ -671,7 +691,11 @@ mod tests {
         let second = DeviceIdentity::load_or_create(&path, "Ignored Rename").unwrap();
         assert_eq!(first, second);
         assert!(first.device_id.starts_with("virtual-"));
-        assert_eq!(first.device_secret.len(), 64);
+        assert_eq!(first.device_secret.len(), 43);
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(&first.device_secret).unwrap().len(),
+            32
+        );
         assert!(first.registration.is_none());
         #[cfg(unix)]
         {
@@ -683,6 +707,44 @@ mod tests {
         }
         fs::remove_file(&path).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_secret_migration_preserves_identity_bytes_and_registered_credentials() {
+        for registered in [false, true] {
+            let path = temp_identity_path();
+            let mut original = DeviceIdentity::generate("Legacy Device").unwrap();
+            original.device_secret = "Ab".repeat(32);
+            if registered {
+                original.registration = Some(StoredRegistration {
+                    broker: BrokerAccess {
+                        endpoint: "mqtt://127.0.0.1:1883".into(),
+                        username: format!("device:{}", original.device_id),
+                        publish_topic: format!("iot/{}/up", original.device_id),
+                        subscribe_topic: format!("iot/{}/down", original.device_id),
+                    },
+                    claim: None,
+                });
+            }
+            original.save_new(&path).unwrap();
+            let loaded = DeviceIdentity::load_or_create(&path, "Ignored Rename").unwrap();
+            assert_eq!(loaded.device_id, original.device_id);
+            assert_eq!(loaded.device_name, original.device_name);
+            if registered {
+                assert_eq!(loaded, original);
+            } else {
+                assert_eq!(
+                    URL_SAFE_NO_PAD.decode(&loaded.device_secret).unwrap(),
+                    [0xab; 32]
+                );
+                assert_eq!(
+                    DeviceIdentity::load_or_create(&path, "Ignored Rename").unwrap(),
+                    loaded
+                );
+            }
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(path.parent().unwrap()).unwrap();
+        }
     }
 
     #[test]
@@ -758,7 +820,7 @@ mod tests {
             version: IDENTITY_VERSION,
             device_id: "virtual-contract-test".to_string(),
             device_name: "Virtual Device".to_string(),
-            device_secret: "ab".repeat(32),
+            device_secret: URL_SAFE_NO_PAD.encode([0xab; 32]),
             registration: None,
         };
         let client = OnboardingClient::new(format!("http://{address}"));
@@ -782,7 +844,12 @@ mod tests {
         assert_eq!(path, "/v1/device-registrations");
         assert_eq!(register["device_id"], "virtual-contract-test");
         assert_eq!(register["device_name"], "Virtual Device");
-        assert_eq!(register["device_secret"], "ab".repeat(32));
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(register["device_secret"].as_str().unwrap())
+                .unwrap(),
+            [0xab; 32]
+        );
         assert!(register.get("owner").is_none());
         let (path, session_request) = receiver.recv().unwrap();
         assert_eq!(path, "/v1/device-sessions");

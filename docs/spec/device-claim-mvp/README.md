@@ -25,6 +25,12 @@ device secret. On Unix the file is created as `0600`; symlinks, loose existing
 permissions, malformed JSON, and identity mismatches fail closed. Updates use
 a same-directory temporary file, `fsync`, and atomic rename.
 
+The secret is encoded as base64url without padding (43 characters for 32 bytes),
+matching Cloud's registration/session credential contract. Legacy unregistered
+hex identities are migrated atomically by re-encoding the same random bytes;
+their device ID and name do not change. Already registered legacy credentials
+are left unchanged to avoid silently breaking existing MQTT/session passwords.
+
 The file stores only the device ID, name, secret, validated broker access, and
 the latest short-lived claim code. Secrets are never returned by the loopback
 API or written to logs. Deleting the file creates a new Cloud identity; there
@@ -45,6 +51,12 @@ The response token, eight-digit PIN, and expiry are kept for loopback display;
 there is no invented `claim_id`, poll token, or credential envelope. Refreshing
 registration replaces only that short-lived claim code and preserves the stable
 device ID and secret.
+
+The panel shows persistent registration progress/errors directly below the
+header, prevents duplicate in-flight clicks, and retains failed attempts in
+`last_error` and recent events. WebSocket state updates cannot erase that local
+feedback. The page-script regression test runs without a browser or live Cloud:
+`node device-sdk/rust/examples/support/panel/html.test.cjs`.
 
 A stored broker registration resumes by opening a new boot-bound session. It
 does not register again on each heartbeat. Presence then sends the complete C

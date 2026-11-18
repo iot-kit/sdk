@@ -249,6 +249,7 @@ impl PanelHub {
             summary: message,
         });
         trim_events(&mut inner.snapshot.recent_events);
+        publish_panel(&mut inner);
     }
 
     pub fn log(&self, summary: impl Into<String>) {
@@ -360,6 +361,23 @@ mod tests {
             updates.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn errors_are_retained_and_pushed_to_panel_subscribers() {
+        let hub = PanelHub::new(PanelSnapshot::onboarding(
+            "virtual-test".into(),
+            "Virtual Device".into(),
+            runtime(1),
+        ));
+        let (_, updates) = hub.subscribe_snapshot();
+        hub.error("Cloud registration failed: HTTP 400 (invalid_argument)");
+        let message = updates.recv().unwrap();
+        assert_eq!(message["type"], "panel");
+        assert_eq!(
+            message["panel"]["last_error"],
+            "Cloud registration failed: HTTP 400 (invalid_argument)"
+        );
     }
 
     #[test]

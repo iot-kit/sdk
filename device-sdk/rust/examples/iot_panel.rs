@@ -281,39 +281,48 @@ fn registration_handler(
     mqtt_connected: Arc<AtomicBool>,
 ) -> panel::http::RegistrationHandler {
     Arc::new(move || {
-        let mut guard = lock(&manager);
-        let device = guard.register().map_err(|error| error.to_string())?;
-        if !mqtt_connected.load(Ordering::SeqCst) {
-            let transport = onboarding_transport(&device)?;
-            let (reply, receiver) = mpsc::channel();
-            activations
-                .try_send(MqttActivation { transport, reply })
-                .map_err(|_| "MQTT activation is already pending".to_string())?;
-            receiver
-                .recv_timeout(Duration::from_secs(12))
-                .map_err(|_| "MQTT activation timed out".to_string())??;
+        hub.log("Cloud registration requested by local panel");
+        eprintln!("Cloud registration requested by local panel");
+        let result = (|| {
+            let mut guard = lock(&manager);
+            let device = guard.register().map_err(|error| error.to_string())?;
+            if !mqtt_connected.load(Ordering::SeqCst) {
+                let transport = onboarding_transport(&device)?;
+                let (reply, receiver) = mpsc::channel();
+                activations
+                    .try_send(MqttActivation { transport, reply })
+                    .map_err(|_| "MQTT activation is already pending".to_string())?;
+                receiver
+                    .recv_timeout(Duration::from_secs(12))
+                    .map_err(|_| "MQTT activation timed out".to_string())??;
+            }
+            update_onboarding_snapshot(&hub, &device);
+            hub.set_connected();
+            drop(guard);
+            start_presence_worker(
+                Arc::clone(&manager),
+                device.session.clone(),
+                Arc::clone(&hub),
+                Arc::clone(&presence_generation),
+                Arc::clone(&mqtt_connected),
+            );
+            Ok(json!({
+                "accepted": "register",
+                "device_id": device.identity.device_id,
+                "registration_state": "ready",
+                "claim_state": device.claim_state,
+                "claim": device.claim.map(|claim| json!({
+                    "token": claim.token,
+                    "pin": claim.pin,
+                    "expires_at": claim.expires_at,
+                })),
+            }))
+        })();
+        if let Err(error) = &result {
+            hub.error(format!("Cloud registration failed: {error}"));
+            eprintln!("Cloud registration failed: {error}");
         }
-        update_onboarding_snapshot(&hub, &device);
-        hub.set_connected();
-        drop(guard);
-        start_presence_worker(
-            Arc::clone(&manager),
-            device.session.clone(),
-            Arc::clone(&hub),
-            Arc::clone(&presence_generation),
-            Arc::clone(&mqtt_connected),
-        );
-        Ok(json!({
-            "accepted": "register",
-            "device_id": device.identity.device_id,
-            "registration_state": "ready",
-            "claim_state": device.claim_state,
-            "claim": device.claim.map(|claim| json!({
-                "token": claim.token,
-                "pin": claim.pin,
-                "expires_at": claim.expires_at,
-            })),
-        }))
+        result
     })
 }
 
