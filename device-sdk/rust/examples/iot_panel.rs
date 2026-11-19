@@ -167,6 +167,16 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let listener = panel::http::bind(panel_address)?;
     let panel_address = listener.local_addr()?;
+    panel::diagnostics::Record {
+        event: "runtime_started",
+        state: Some(if onboarding_mode {
+            "onboarding"
+        } else {
+            "preprovisioned"
+        }),
+        ..Default::default()
+    }
+    .emit();
     let (commands, command_receiver) = panel::engine::channel();
     let (activation_sender, activation_receiver) = panel::engine::activation_channel();
     let presence_generation = Arc::new(AtomicU64::new(0));
@@ -215,6 +225,13 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn connected_onboarding_transport(device: &OnboardedDevice) -> Result<MqttTransport, String> {
+    let started = std::time::Instant::now();
+    panel::diagnostics::Record {
+        event: "mqtt_connect_start",
+        operation: Some("startup"),
+        ..Default::default()
+    }
+    .emit();
     let broker =
         BrokerEndpoint::parse(&device.broker.endpoint).map_err(|error| error.to_string())?;
     let mut transport = MqttTransport::new(
@@ -225,9 +242,21 @@ fn connected_onboarding_transport(device: &OnboardedDevice) -> Result<MqttTransp
             )
             .with_tls(broker.tls),
     );
-    transport
-        .connect()
-        .map_err(|error| format!("registered MQTT connect failed: {error}"))?;
+    let result = transport.connect();
+    panel::diagnostics::Record {
+        event: "mqtt_connect_end",
+        operation: Some("startup"),
+        state: Some(if result.is_ok() {
+            "connected"
+        } else {
+            "failed"
+        }),
+        code: result.as_ref().err().map(|_| "mqtt_connect_failed"),
+        elapsed_ms: Some(started.elapsed().as_millis()),
+        ..Default::default()
+    }
+    .emit();
+    result.map_err(|_| "registered MQTT connect failed".to_string())?;
     Ok(transport)
 }
 
@@ -282,7 +311,11 @@ fn registration_handler(
 ) -> panel::http::RegistrationHandler {
     Arc::new(move || {
         hub.log("Cloud registration requested by local panel");
-        eprintln!("Cloud registration requested by local panel");
+        panel::diagnostics::Record {
+            event: "registration_runtime_start",
+            ..Default::default()
+        }
+        .emit();
         let result = (|| {
             let mut guard = lock(&manager);
             let device = guard.register().map_err(|error| error.to_string())?;
@@ -320,8 +353,13 @@ fn registration_handler(
         })();
         if let Err(error) = &result {
             hub.error(format!("Cloud registration failed: {error}"));
-            eprintln!("Cloud registration failed: {error}");
         }
+        panel::diagnostics::Record {
+            event: "registration_runtime_end",
+            state: Some(if result.is_ok() { "ok" } else { "failed" }),
+            ..Default::default()
+        }
+        .emit();
         result
     })
 }

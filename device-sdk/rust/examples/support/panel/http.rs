@@ -89,7 +89,29 @@ fn handle_connection(
             return;
         }
     };
-    if let Err(error) = route_http(&mut stream, request, commands, hub, registration) {
+    let is_registration = request.method == "POST" && request.path == "/api/register";
+    let request_id = super::diagnostics::next_request_id();
+    let started = std::time::Instant::now();
+    if is_registration {
+        super::diagnostics::Record {
+            event: "panel_registration_received",
+            request_id: Some(request_id),
+            ..Default::default()
+        }
+        .emit();
+    }
+    let result = route_http(&mut stream, request, commands, hub, registration);
+    if is_registration {
+        super::diagnostics::Record {
+            event: "panel_registration_end",
+            request_id: Some(request_id),
+            status: Some(result.as_ref().err().map_or(200, |error| error.status)),
+            elapsed_ms: Some(started.elapsed().as_millis()),
+            ..Default::default()
+        }
+        .emit();
+    }
+    if let Err(error) = result {
         let _ = write_error(&mut stream, error.status, &error.message);
     }
 }

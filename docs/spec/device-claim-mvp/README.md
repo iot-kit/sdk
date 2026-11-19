@@ -58,6 +58,25 @@ header, prevents duplicate in-flight clicks, and retains failed attempts in
 feedback. The page-script regression test runs without a browser or live Cloud:
 `node device-sdk/rust/examples/support/panel/html.test.cjs`.
 
+Runtime stderr diagnostics use a fixed JSON schema: timestamp, component, PID,
+event, process-local request ID, operation, HTTP status, allowlisted error code,
+elapsed milliseconds, state, session epoch, and presence sequence. Local
+`panel_registration_received/end` events cover parsed button requests including
+rejections; `cloud_request_start/end` cover registration, session and presence
+HTTP exchanges (not a claim that semantic validation succeeded). MQTT connect
+attempts/results and disconnect transitions, presence transitions, and claim
+transitions are logged separately. Remote error messages/codes are never copied
+verbatim; unknown codes become `unknown_error`. No payload, credential, PIN,
+claim/session token, JWT, endpoint URL or signed URL is included in these records.
+
+Deploying logging changes requires explicitly loading the newly built executable;
+a local commit/build does not upgrade a running launchd process. Never replace
+the A/8787 executable or occupy the user's 8788 claim flow for automated E2E.
+Real account → maker-desktop claim → owned device/session → download/load/home/
+start → authoritative virtual job completion requires a separate identity and
+an isolated maker-desktop test session. Cloud API smoke tests and the isolated
+MQTT/C-runtime test alone do not establish that full product flow.
+
 A stored broker registration resumes by opening a new boot-bound session. It
 does not register again on each heartbeat. Presence then sends the complete C
 runtime snapshot every 15 seconds with a host heartbeat sequence:

@@ -158,6 +158,14 @@ impl PanelHub {
 
     pub fn set_connected(&self) {
         let mut inner = lock(&self.inner);
+        if inner.snapshot.connection_status != "connected" {
+            super::diagnostics::Record {
+                event: "connection_state_changed",
+                state: Some("connected"),
+                ..Default::default()
+            }
+            .emit();
+        }
         inner.snapshot.connection_status = "connected".to_string();
         inner.snapshot.last_error = None;
         publish_panel(&mut inner);
@@ -195,6 +203,17 @@ impl PanelHub {
         if inner.snapshot.claim_state == claim_state && inner.snapshot.claim == claim {
             return;
         }
+        super::diagnostics::Record {
+            event: "claim_state_changed",
+            state: Some(match claim_state {
+                "ready" => "ready",
+                "pending" => "pending",
+                "unclaimed" => "unclaimed",
+                _ => "unknown",
+            }),
+            ..Default::default()
+        }
+        .emit();
         inner.snapshot.claim_state = claim_state.to_string();
         inner.snapshot.claim = claim;
         publish_panel(&mut inner);
@@ -202,6 +221,21 @@ impl PanelHub {
 
     pub fn presence_ok(&self, session_epoch: i64, seq: i64, last_seen: String) {
         let mut inner = lock(&self.inner);
+        if inner
+            .snapshot
+            .presence
+            .as_ref()
+            .is_none_or(|presence| presence.state != "online")
+        {
+            super::diagnostics::Record {
+                event: "presence_state_changed",
+                state: Some("online"),
+                session_epoch: Some(session_epoch),
+                seq: Some(seq),
+                ..Default::default()
+            }
+            .emit();
+        }
         inner.snapshot.presence = Some(PresenceDisplay {
             state: "online".to_string(),
             session_epoch: Some(session_epoch),
@@ -214,6 +248,20 @@ impl PanelHub {
 
     pub fn presence_error(&self, session_epoch: Option<i64>, message: impl Into<String>) {
         let mut inner = lock(&self.inner);
+        if inner
+            .snapshot
+            .presence
+            .as_ref()
+            .is_none_or(|presence| presence.state != "degraded")
+        {
+            super::diagnostics::Record {
+                event: "presence_state_changed",
+                state: Some("degraded"),
+                session_epoch,
+                ..Default::default()
+            }
+            .emit();
+        }
         let previous_seq = inner
             .snapshot
             .presence

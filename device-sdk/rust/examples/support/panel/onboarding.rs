@@ -2,8 +2,9 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::diagnostics::{self, Record};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -256,6 +257,54 @@ impl OnboardingClient {
     }
 
     fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T, OnboardingError> {
+        let request_id = diagnostics::next_request_id();
+        let started = Instant::now();
+        let mut status = None;
+        let operation = match path {
+            "/v1/device-registrations" => "registration",
+            "/v1/device-sessions" => "session",
+            "/v1/device-presence" => "presence",
+            _ => "unknown",
+        };
+        Record {
+            event: "cloud_request_start",
+            request_id: Some(request_id),
+            operation: Some(operation),
+            seq: body.get("seq").and_then(Value::as_i64),
+            ..Default::default()
+        }
+        .emit();
+        let result = self.post_inner(path, body, &mut status);
+        let code = match &result {
+            Err(OnboardingError::Api { code, .. }) => Some(diagnostics::safe_code(code)),
+            Err(_) if status.is_some() => Some("invalid_response"),
+            Err(OnboardingError::Message(message)) if message.contains("timed out") => {
+                Some("timeout")
+            }
+            Err(_) => Some("transport_or_encoding_error"),
+            Ok(_) => None,
+        };
+        Record {
+            event: "cloud_request_end",
+            request_id: Some(request_id),
+            operation: Some(operation),
+            status,
+            seq: body.get("seq").and_then(Value::as_i64),
+            code,
+            elapsed_ms: Some(started.elapsed().as_millis()),
+            state: Some(if result.is_ok() { "ok" } else { "failed" }),
+            ..Default::default()
+        }
+        .emit();
+        result
+    }
+
+    fn post_inner<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Value,
+        observed_status: &mut Option<u16>,
+    ) -> Result<T, OnboardingError> {
         let url = format!("{}{}", self.base_url, path);
         let encoded = serde_json::to_vec(body).map_err(|_| {
             OnboardingError::Message("cannot encode onboarding API request".to_string())
@@ -272,6 +321,7 @@ impl OnboardingClient {
                 _ => OnboardingError::Message("onboarding API transport failed".to_string()),
             })?;
         let status = response.status().as_u16();
+        *observed_status = Some(status);
         if !(200..300).contains(&status) {
             #[derive(Deserialize)]
             struct ApiError {
@@ -284,7 +334,7 @@ impl OnboardingClient {
                 .read_to_vec()
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<ApiError>(&bytes).ok())
-                .map(|error| error.code)
+                .map(|error| diagnostics::safe_code(&error.code).to_string())
                 .unwrap_or_else(|| "invalid_error_response".to_string());
             return Err(OnboardingError::Api { status, code });
         }
@@ -707,6 +757,39 @@ mod tests {
         }
         fs::remove_file(&path).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cloud_error_payload_is_not_exposed_in_diagnostics_or_panel_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = [0; 4096];
+            stream.read(&mut bytes).unwrap();
+            let body = br#"{"code":"secret-token-signed-url","message":"sensitive-payload"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        });
+        let identity = DeviceIdentity::generate("Isolated Error Test").unwrap();
+        let error = OnboardingClient::new(format!("http://{address}"))
+            .register(&identity)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            OnboardingError::Api {
+                status: 400,
+                code: "unknown_error".into()
+            }
+        );
+        assert!(!error.to_string().contains("sensitive"));
+        server.join().unwrap();
     }
 
     #[test]

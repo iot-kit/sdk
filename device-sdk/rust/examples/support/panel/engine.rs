@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use super::c_runtime::{CRuntime, HostAction};
 use super::camera_upload::{self, UploadEvent};
+use super::diagnostics::Record;
 use super::download::{self, DownloadEvent};
 use super::model::PanelHub;
 
@@ -180,10 +181,17 @@ pub fn run(
 
     loop {
         while let Ok(activation) = activations.try_recv() {
+            let started = Instant::now();
+            Record {
+                event: "mqtt_connect_start",
+                operation: Some("main"),
+                ..Default::default()
+            }
+            .emit();
             let mut transport = activation.transport;
             let result = transport
                 .connect()
-                .map_err(|error| format!("main MQTT connect failed: {error}"));
+                .map_err(|_| "main MQTT connect failed".to_string());
             if result.is_ok() {
                 if let Some(current) = main_transport.as_mut() {
                     let _ = current.close();
@@ -191,6 +199,19 @@ pub fn run(
                 main_transport = Some(transport);
                 mqtt_connected.store(true, Ordering::SeqCst);
             }
+            Record {
+                event: "mqtt_connect_end",
+                operation: Some("main"),
+                state: Some(if result.is_ok() {
+                    "connected"
+                } else {
+                    "failed"
+                }),
+                code: result.as_ref().err().map(|_| "mqtt_connect_failed"),
+                elapsed_ms: Some(started.elapsed().as_millis()),
+                ..Default::default()
+            }
+            .emit();
             let _ = activation.reply.send(result);
         }
         match commands.recv_timeout(LOOP_INTERVAL) {
@@ -223,7 +244,16 @@ pub fn run(
             &hub,
             &mut published,
         ) {
-            mqtt_connected.store(false, Ordering::SeqCst);
+            if mqtt_connected.swap(false, Ordering::SeqCst) {
+                Record {
+                    event: "mqtt_state_changed",
+                    operation: Some("main"),
+                    state: Some("disconnected"),
+                    code: Some("mqtt_receive_failed"),
+                    ..Default::default()
+                }
+                .emit();
+            }
             hub.error(error);
         }
         if let Err(error) = handle_host_actions(
