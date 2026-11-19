@@ -1,10 +1,11 @@
 use std::io::Read;
 use std::sync::mpsc::SyncSender;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_GCODE_BYTES: usize = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 32 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 pub enum DownloadEvent {
     HttpResponse {
@@ -86,6 +87,24 @@ fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
 }
 
+#[derive(Default)]
+struct ProgressThrottle {
+    last_sent_at: Option<Instant>,
+}
+
+impl ProgressThrottle {
+    fn should_send(&mut self, now: Instant) -> bool {
+        if self
+            .last_sent_at
+            .is_some_and(|last| now.saturating_duration_since(last) < PROGRESS_INTERVAL)
+        {
+            return false;
+        }
+        self.last_sent_at = Some(now);
+        true
+    }
+}
+
 fn download(
     job_id: &str,
     url: &str,
@@ -123,6 +142,7 @@ fn download(
             .min(MAX_GCODE_BYTES as u64) as usize,
     );
     let mut chunk = [0_u8; READ_CHUNK_BYTES];
+    let mut progress = ProgressThrottle::default();
     loop {
         let read = reader
             .read(&mut chunk)
@@ -137,18 +157,20 @@ fn download(
             ));
         }
         bytes.extend_from_slice(&chunk[..read]);
-        events
-            .send(DownloadEvent::Progress {
-                job_id: job_id.to_string(),
-                bytes_received: bytes.len() as u64,
-                bytes_total,
-            })
-            .map_err(|_| {
-                failure(
-                    "download_runtime_stopped",
-                    "runtime stopped during download",
-                )
-            })?;
+        if progress.should_send(Instant::now()) {
+            events
+                .send(DownloadEvent::Progress {
+                    job_id: job_id.to_string(),
+                    bytes_received: bytes.len() as u64,
+                    bytes_total,
+                })
+                .map_err(|_| {
+                    failure(
+                        "download_runtime_stopped",
+                        "runtime stopped during download",
+                    )
+                })?;
+        }
     }
     if bytes.is_empty() {
         return Err(failure("download_empty", "downloaded G-code is empty"));
@@ -169,6 +191,27 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn progress_throttle_sends_first_and_latest_sample_per_interval() {
+        let started = Instant::now();
+        let mut throttle = ProgressThrottle::default();
+        let mut sent = Vec::new();
+        for (elapsed_ms, bytes_received) in [
+            (0, 32_768),
+            (50, 65_536),
+            (199, 98_304),
+            (200, 131_072),
+            (399, 163_840),
+            (400, 196_608),
+        ] {
+            if throttle.should_send(started + Duration::from_millis(elapsed_ms)) {
+                sent.push(bytes_received);
+            }
+        }
+
+        assert_eq!(sent, [32_768, 131_072, 196_608]);
+    }
 
     #[test]
     fn http_status_failure_keeps_status_without_signed_url() {
