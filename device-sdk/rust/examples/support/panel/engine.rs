@@ -235,7 +235,7 @@ pub fn run(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        if let Err(error) = receive_mqtt(
+        poll_mqtt(
             &mut main_transport,
             &mut camera_transport,
             &mut runtime,
@@ -243,19 +243,8 @@ pub fn run(
             &camera_id,
             &hub,
             &mut published,
-        ) {
-            if mqtt_connected.swap(false, Ordering::SeqCst) {
-                Record {
-                    event: "mqtt_state_changed",
-                    operation: Some("main"),
-                    state: Some("disconnected"),
-                    code: Some("mqtt_receive_failed"),
-                    ..Default::default()
-                }
-                .emit();
-            }
-            hub.error(error);
-        }
+            &mqtt_connected,
+        );
         if let Err(error) = handle_host_actions(
             &mut runtime,
             &mut main_transport,
@@ -271,7 +260,8 @@ pub fn run(
         ) {
             hub.error(error);
         }
-        while let Ok(event) = download_receiver.try_recv() {
+        // Keep each observer fan-out within one MQTT request batch; poll below before the next.
+        if let Ok(event) = download_receiver.try_recv() {
             if let Err(error) = handle_download_event(
                 &mut runtime,
                 &mut main_transport,
@@ -286,6 +276,16 @@ pub fn run(
             ) {
                 hub.error(error);
             }
+            poll_mqtt(
+                &mut main_transport,
+                &mut camera_transport,
+                &mut runtime,
+                &device_id,
+                &camera_id,
+                &hub,
+                &mut published,
+                &mqtt_connected,
+            );
         }
         while let Ok(event) = upload_receiver.try_recv() {
             if let Err(error) = handle_camera_upload_event(
@@ -325,6 +325,40 @@ pub fn run(
     mqtt_connected.store(false, Ordering::SeqCst);
     if let Some(transport) = camera_transport.as_mut() {
         let _ = transport.close();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_mqtt(
+    main_transport: &mut Option<MqttTransport>,
+    camera_transport: &mut Option<MqttTransport>,
+    runtime: &mut CRuntime,
+    device_id: &str,
+    camera_id: &str,
+    hub: &PanelHub,
+    published: &mut SnapshotCursor,
+    mqtt_connected: &AtomicBool,
+) {
+    if let Err(error) = receive_mqtt(
+        main_transport,
+        camera_transport,
+        runtime,
+        device_id,
+        camera_id,
+        hub,
+        published,
+    ) {
+        if mqtt_connected.swap(false, Ordering::SeqCst) {
+            Record {
+                event: "mqtt_state_changed",
+                operation: Some("main"),
+                state: Some("disconnected"),
+                code: Some("mqtt_receive_failed"),
+                ..Default::default()
+            }
+            .emit();
+        }
+        hub.error(error);
     }
 }
 

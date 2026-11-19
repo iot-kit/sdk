@@ -481,7 +481,7 @@ mod integration_tests {
     use std::time::{Duration, Instant};
 
     use iot_app::{AppMessage, AppSdk, DeviceHandle};
-    use iot_proto_core::Addr;
+    use iot_proto_core::{Addr, Frame};
     use serde_json::{json, Value};
     use tungstenite::stream::MaybeTlsStream;
     use tungstenite::{Message, WebSocket};
@@ -651,7 +651,11 @@ mod integration_tests {
         });
         assert_eq!(
             downloading["state"]["job"]["progress"]["mode"],
-            "indeterminate"
+            "determinate"
+        );
+        assert_eq!(
+            downloading["state"]["job"]["progress"]["bytes_total"],
+            SAMPLE_GCODE.len()
         );
         assert_same_job_commit(
             &downloading,
@@ -728,6 +732,111 @@ mod integration_tests {
         app.close(handle).unwrap();
     }
 
+    #[test]
+    fn download_events_poll_mqtt_between_observer_fan_outs() {
+        const CHILD_ENV: &str = "IOT_PANEL_BACKPRESSURE_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "integration_tests::download_events_poll_mqtt_between_observer_fan_outs",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "backpressure child test failed");
+            return;
+        }
+
+        let broker = MockMqttBroker::start_for_devices("A", ["A".to_string()]).unwrap();
+        let gcode = Box::leak(vec![b'\n'; 33_762].into_boxed_slice());
+        let gcode_url = start_gcode_server(gcode);
+        let mut runtime = CRuntime::new("A", "boot-backpressure-test", 1000.0).unwrap();
+        for (request_id, observer) in [
+            "stale-1", "stale-2", "stale-3", "stale-4", "stale-5", "stale-6", "stale-7",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request_id = request_id as u64 + 1;
+            runtime
+                .feed_frame(&Frame::req(
+                    Addr::new("client", observer),
+                    Addr::new("device", "A"),
+                    request_id,
+                    json!({
+                        "request_id": request_id,
+                        "method": "device.device.get_status",
+                        "params": {},
+                    }),
+                ))
+                .unwrap();
+            while runtime.poll_frame().unwrap().is_some() {}
+        }
+        runtime
+            .feed_frame(&Frame::req(
+                Addr::new("client", "A"),
+                Addr::new("device", "A"),
+                8,
+                json!({
+                    "request_id": 8,
+                    "method": "device.job.download",
+                    "params": { "file_url": gcode_url },
+                }),
+            ))
+            .unwrap();
+        while runtime.poll_frame().unwrap().is_some() {}
+        let initial = runtime.snapshot().unwrap();
+        let hub = Arc::new(PanelHub::new(PanelSnapshot::connecting(
+            format!("mqtt://127.0.0.1:{}", broker.port()),
+            "A".to_string(),
+            "Cavo Virtual Device A".to_string(),
+            initial,
+        )));
+        hub.set_connected();
+
+        let mut device_transport =
+            MqttTransport::new(MqttConfig::device("A", "127.0.0.1", broker.port()));
+        device_transport.connect().unwrap();
+        let (commands, command_receiver) = panel::engine::channel();
+        let (_activation_sender, activation_receiver) = panel::engine::activation_channel();
+        let mqtt_connected = Arc::new(AtomicBool::new(true));
+        let engine_hub = Arc::clone(&hub);
+        thread::spawn(move || {
+            panel::engine::run(
+                Some(device_transport),
+                None,
+                runtime,
+                "A".to_string(),
+                "camera-A".to_string(),
+                engine_hub,
+                command_receiver,
+                activation_receiver,
+                mqtt_connected,
+            )
+        });
+
+        let deadline = Instant::now() + TIMEOUT;
+        let downloaded = loop {
+            let snapshot = hub.snapshot();
+            if snapshot.runtime["state"]["job"]["phase"] == "downloaded" {
+                break snapshot.runtime;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for backpressured download completion; last={}",
+                snapshot.runtime
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            downloaded["state"]["job"]["progress"]["bytes_total"],
+            33_762
+        );
+        drop(commands);
+    }
+
     fn start_gcode_server(bytes: &'static [u8]) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -739,11 +848,12 @@ mod integration_tests {
                 stream.read_exact(&mut byte).unwrap();
                 request.push(byte[0]);
             }
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            )
+            .unwrap();
             stream.write_all(bytes).unwrap();
         });
         format!("http://{address}/sample-raster.gcode")
