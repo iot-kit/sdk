@@ -20,16 +20,27 @@ body{background:#f6f6f7;color:#25292b}body[data-mode=dark]{background:#181c1e;co
 .review{background:#fff;border-color:#e1e5e7}.review small{color:#687275}.review button,.review select{background:#f3f4f5;color:#25292b;border-color:#e1e5e7}
 body[data-mode=dark] .review{background:#22282b;border-color:#3a4448}body[data-mode=dark] .review small{color:#a3b0b5}body[data-mode=dark] .review button,body[data-mode=dark] .review select{background:#2b3236;color:#eaf0f1;border-color:#3a4448}
 button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline-color:var(--accent-ink,#146E69)}
+.settings-entry{border:0;background:var(--inset);min-height:40px;user-select:none}
+.appearance-dialog{width:min(420px,calc(100% - 32px));max-height:calc(100dvh - 48px);margin:auto;padding:24px;border:0;border-radius:20px;background:var(--surface);color:var(--ink);box-shadow:0 20px 70px #0003;animation:sheet-enter 240ms cubic-bezier(.2,.8,.2,1) both;color-scheme:light;overflow:auto}
+.console[data-mode=dark] .appearance-dialog{color-scheme:dark}
+.appearance-dialog::backdrop{background:#10181c45;backdrop-filter:blur(8px)}
+.appearance-dialog h2{font-size:21px;line-height:1.3;margin:4px 0 0;letter-spacing:-.03em}
+.appearance-fields{display:grid;gap:12px;margin:24px 0 16px}
+.appearance-field{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 14px;border-radius:12px;background:var(--paper);font-size:13px;user-select:none}
+.appearance-field select{min-width:164px;min-height:40px;padding:8px 10px;border:0;border-radius:8px;background:var(--surface);color:var(--ink)}
+.appearance-summary{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.appearance-swatch{width:14px;height:14px;border-radius:50%;background:var(--brand);flex:none}
+.appearance-note{font-size:12px;color:var(--muted);margin:12px 0 0;line-height:1.5}
+@media(pointer:coarse){.settings-entry,.appearance-dialog .close-button{min-width:44px;min-height:44px}.appearance-field select{min-height:44px;font-size:16px}}
+@media(max-width:380px){.appearance-dialog{padding:20px}.appearance-field{gap:10px;padding:10px}.appearance-field select{min-width:0;width:65%}}
 </style>
 </head>
 <body>
 <header class="review"><div><strong>虚拟设备控制台 · 第一稿</strong><small>离线可点击 · 待用户确认 · 外部评审工具</small></div><div class="review-controls">
 <label>场景 <select id="scene"><option value="runtime">当前能力 · 预置凭据</option><option value="claim">首次开机 · 认领契约预演</option></select></label>
-<label>明暗 <select id="mode"><option value="light">Light</option><option value="dark">Dark</option></select></label>
-<label>主题色 <select id="palette"><option value="tiffany">蒂芙尼蓝 · 默认</option><option value="orange">亮暖橙</option><option value="apricot">透亮杏橙</option><option value="yellow">琥珀黄</option><option value="cabernet">赤霞珠红</option><option value="glacier">冰川蓝 · V1</option><option value="blue">清蓝</option><option value="teal">湖青</option><option value="green">松绿</option><option value="coral">莓红</option></select></label>
 <button id="reset" type="button">重置演示</button></div></header>
 <main class="stage"><article class="console" id="console" data-mode="light" aria-label="虚拟设备控制台">
-<header class="product-header"><div class="identity"><div class="eyebrow">CAVO / VIRTUAL DEVICE</div><label class="sr-only" for="device-name">设备名称</label><input class="name" id="device-name" value="Cavo Virtual A" maxlength="32"><small>桌面运动台 · 设备 A</small></div><div class="connections"><div><b id="main-state"></b><small>主机链路</small></div><div><b id="camera-state"></b><small>相机链路 · 独立连接</small></div></div><button class="button" id="register" type="button">云端上报注册</button></header>
+<header class="product-header"><div class="identity"><div class="eyebrow">CAVO / VIRTUAL DEVICE</div><label class="sr-only" for="device-name">设备名称</label><input class="name" id="device-name" value="Cavo Virtual A" maxlength="32"><small>桌面运动台 · 设备 A</small></div><div class="connections"><div><b id="main-state"></b><small>主机链路</small></div><div><b id="camera-state"></b><small>相机链路 · 独立连接</small></div></div><button class="button" id="register" type="button">云端上报注册</button><button class="button settings-entry" id="open-settings" type="button" aria-haspopup="dialog" aria-controls="appearance-dialog">设置</button></header>
 <div class="binding-strip"><span>注册 <b id="registration"></b></span><span>归属 <b id="ownership"></b></span><span class="simulated">SIMULATED · 离线演示 · 作业 ×5</span></div>
 <div class="workspace"><section class="machine-room" aria-label="设备工作区"><h2 class="section-heading">工作区 <small>400 × 400 mm · 示意范围</small></h2><div class="machine-stage"><div class="machine"><div class="machine-frame"></div><div class="camera-unit" id="camera-unit" data-online="false" aria-hidden="true"></div>
 <svg class="machine-bed" viewBox="-30 -18 450 445" role="img" aria-label="原创虚拟运动台俯视示意，设备头与坐标对应">
@@ -42,9 +53,18 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 <div class="speed-group"><label class="speed-label" for="feed">点动速度 <output id="feed-label">1200 mm/min</output></label><input id="feed" type="range" min="300" max="2400" value="1200" step="300"></div><p class="control-hint" id="control-hint">坐标为零不代表已回零；这是模拟运动。</p><div class="separator"></div><div class="camera-status"><span>材料相机</span><b id="camera-detail">未连接</b></div><p class="control-hint">主机与相机各自连接。相机离线不显示旧照片为实时画面。</p></aside></div>
 <section class="job-dock" aria-label="当前设备唯一作业"><div class="job-file"><div class="eyebrow">CURRENT JOB / SAMPLE</div><strong>山野工作室.gcode</strong><small>本地示例 · 仅演示矩形轮廓 · 不读取真实文件</small></div><div class="job-state"><div class="job-state-head"><strong id="job-phase">尚无作业</strong><output id="job-value">—</output></div><progress id="job-progress" max="100" value="0" aria-label="当前设备作业进度"></progress><div class="job-fine"><span id="job-meta">等待下载</span><span id="job-id">无作业</span></div></div><div class="job-actions"><button type="button" class="button" id="download">下载示例</button><button type="button" class="button" id="load">装载</button><button type="button" class="button primary" id="start">启动作业</button><button type="button" class="button danger" id="stop">停止</button></div></section>
 <footer class="product-footer"><span class="live-dot" aria-hidden="true"></span><output id="command-status" role="status" aria-live="polite">离线设计样板，未连接真实设备。</output><button type="button" class="button quiet" id="snapshot">查看状态</button></footer>
+<dialog class="appearance-dialog" id="appearance-dialog" aria-labelledby="appearance-title" aria-describedby="appearance-note">
+<div class="sheet-header"><div><div class="eyebrow">设置</div><h2 id="appearance-title">外观</h2></div><button class="close-button" type="button" id="close-settings" aria-label="关闭设置">×</button></div>
+<div class="appearance-fields">
+<label class="appearance-field" for="mode"><span>明暗模式</span><select id="mode"><option value="light">浅色 · Light</option><option value="dark">深色 · Dark</option></select></label>
+<label class="appearance-field" for="palette"><span>主题色</span><select id="palette"><option value="tiffany">蒂芙尼蓝 · 默认</option><option value="orange">亮暖橙</option><option value="apricot">透亮杏橙</option><option value="yellow">琥珀黄</option><option value="cabernet">赤霞珠红</option><option value="glacier">冰川蓝 · V1</option><option value="blue">清蓝</option><option value="teal">湖青</option><option value="green">松绿</option><option value="coral">莓红</option></select></label>
+</div>
+<div class="appearance-summary"><span class="appearance-swatch" aria-hidden="true"></span><output id="appearance-summary" aria-live="polite"></output></div>
+<p class="appearance-note" id="appearance-note">更改立即生效并保存在本机。浅色与深色分别记住各自的主题色。</p>
+</dialog>
 <div id="claim-overlay" class="sheet-backdrop" hidden><section class="claim-sheet" role="dialog" aria-modal="true" aria-labelledby="claim-title"><div class="sheet-header"><div><div class="eyebrow">DEVICE CLAIM / DEMO</div><h2 id="claim-title">用手机认领设备</h2></div><button class="close-button" type="button" id="close-claim" aria-label="关闭认领面板">×</button></div><div id="claim-content"></div></section></div>
 </article></main>
-<details class="event-panel" id="demo-events"><summary>演示事件与能力边界 · 产品外部</summary><p id="capability-note"></p><div class="event-controls"><button type="button" data-event="registered">注入注册成功</button><button type="button" data-event="claimed">注入手机绑定完成</button><button type="button" data-event="main">切换主机连接</button><button type="button" data-event="camera">切换相机连接</button><button type="button" data-event="expired">使 PIN 过期</button><button type="button" data-event="failed">注入当前动作失败</button></div><p>所有操作仅修改当前页面内存。QR 为占位示意，不可扫描；PIN <code>731208</code> 是固定的公开演示数据。手机稿与设备稿各自独立，无跨页面同步。短时有效期为本地设计提案，待 Cloud 契约确认。</p><p>当前 SDK 以 C runtime 为唯一事实源，支持点动、模拟回零和作业下载 / 装载 / 启动 / 运行停止；无暂停恢复。认领入口尚未实现，预置凭据不等于用户已绑定。真实界面须按能力启用；本稿不连接 MQTT、WebSocket、HTTP 或相机。</p><p>依据：<a href="../../spec/device-claim-mvp/README.md">认领接缝提案</a>、<a href="../../../device-sdk/rust/examples/support/panel/runtime-contract.md">运行时契约</a>。设备结构与铭牌为原创矢量示意；系统字体仅调用，不打包。主题均为候选，非最终品牌裁决。</p><pre class="event-log" id="event-log" aria-label="本地模拟事件记录"></pre></details>
+<details class="event-panel" id="demo-events"><summary>演示事件与能力边界 · 产品外部</summary><p id="capability-note"></p><div class="event-controls"><button type="button" data-event="registered">注入注册成功</button><button type="button" data-event="claimed">注入手机绑定完成</button><button type="button" data-event="main">切换主机连接</button><button type="button" data-event="camera">切换相机连接</button><button type="button" data-event="expired">使 PIN 过期</button><button type="button" data-event="failed">注入当前动作失败</button></div><p>设备操作仅修改当前页面内存；外观偏好保存在本机浏览器。QR 为占位示意，不可扫描；PIN <code>731208</code> 是固定的公开演示数据。手机稿与设备稿各自独立，无跨页面同步。短时有效期为本地设计提案，待 Cloud 契约确认。</p><p>当前 SDK 以 C runtime 为唯一事实源，支持点动、模拟回零和作业下载 / 装载 / 启动 / 运行停止；无暂停恢复。认领入口尚未实现，预置凭据不等于用户已绑定。真实界面须按能力启用；本稿不连接 MQTT、WebSocket、HTTP 或相机。</p><p>依据：<a href="../../spec/device-claim-mvp/README.md">认领接缝提案</a>、<a href="../../../device-sdk/rust/examples/support/panel/runtime-contract.md">运行时契约</a>。设备结构与铭牌为原创矢量示意；系统字体仅调用，不打包。沿用 Cavo 统一十套主题，默认蒂芙尼蓝；主控屏右上角“设置 → 外观”可切换明暗与主题色。</p><pre class="event-log" id="event-log" aria-label="本地模拟事件记录"></pre></details>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
@@ -74,6 +94,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
     root.dataset.mode=mode;root.dataset.palette=key;document.body.dataset.mode=mode;
     for(const [name,value] of [['accent',theme.button],['on-accent',theme.onButton],['accent-ink',theme.accent],['brand',theme.brand],['soft',theme.tint]])root.style.setProperty('--'+name,value);
     if(save)try{localStorage.setItem(appearanceKey,JSON.stringify(appearance));}catch{}
+    $('appearance-summary').textContent=`${mode==='light'?'浅色':'深色'} · ${palettes[key].name}`;
   }
   function led(label, on) { const span = document.createElement('span'); const dot = document.createElement('i'); dot.className = 'status-led' + (on?' on':''); dot.setAttribute('aria-hidden','true'); span.append(dot,document.createTextNode(label)); return span; }
   function busy() { return !!pending || !!activeJog || state.homing === 'homing' || ['downloading','loading','running'].includes(state.job.phase); }
@@ -207,6 +228,13 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
   });
   $('device-name').addEventListener('change',()=>{const name=$('device-name').value.trim();$('device-name').value=name||'Cavo Virtual A';tell('设备名称已在当前样板更新 · 未上报云端');});
   $('close-claim').onclick=closeClaim;
+  $('open-settings').onclick=()=>{stopJog();$('appearance-dialog').showModal();};
+  $('close-settings').onclick=()=>$('appearance-dialog').close();
+  $('appearance-dialog').addEventListener('click',event=>{
+    if(event.target!==$('appearance-dialog'))return;
+    const box=event.currentTarget.getBoundingClientRect();
+    if(event.clientX<box.left||event.clientX>box.right||event.clientY<box.top||event.clientY>box.bottom)event.currentTarget.close();
+  });
   $('claim-overlay').addEventListener('click',event=>{if(event.target===$('claim-overlay')||event.target.closest('[data-claim-close]'))closeClaim();if(event.target.id==='renew-pin'){closeClaim();state.registration='none';state.claim=null;render();$('register').click();}});
   document.addEventListener('keydown',event=>{
     if(event.key==='Escape'){stopJog();if(!$('claim-overlay').hidden)closeClaim();}
