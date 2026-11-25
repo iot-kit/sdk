@@ -204,6 +204,35 @@ must come from the authorized app identity and must not be committed, printed,
 or stored in QML. Cloud registration currently provisions only the main device
 principal; it does not yet make the new-path camera MQTT handle available.
 
+## Surface-bound engraving compatibility
+
+The current maker-sdk surface CAM uses the same executable job handoff. A
+surface-bound job is eligible for this virtual runtime only when its frozen
+plan and artifact metadata identify `cavo-virtual-c-v1` version `1`,
+`physicalMachine=false`, and `validation=virtual-runtime-only`. The executable
+bytes remain `text/x-gcode`; hosts must not invent a second surface-specific
+MQTT payload or infer execution from the 3D/assembly preview.
+
+For that profile, maker-sdk accepts surface-bound `engraveLine`, `engraveFill`,
+and `raster` operations and rejects surface-bound `cut`. It resolves the
+surface binding into surface-local millimeter toolpaths before producing the
+JobArtifact. The IoT runtime does not reinterpret the 3D binding, material, or
+surface transform. It downloads the exact frozen artifact and validates the
+resulting G-code against its bounded dialect during `device.job.load`.
+
+The supported executable dialect is comments, `G21`, `G90`, `G0`/`G1`,
+`X`/`Y`/`Z`/`F`/`S`, `M3`/`M4`/`M5`, and `M8`/`M9`. The virtual runtime uses
+the parsed motion for authoritative simulated progress. It accepts laser power
+and air-assist words as profile-compatible instructions but does not claim
+physical power calibration, material removal, workholding, limits, focus, or
+collision safety. A physical-machine profile therefore remains a separate,
+unimplemented device-domain contract.
+
+The host keeps the normal ownership guards: source revision, plan hash,
+artifact SHA-256 and size, device ID, runtime ID, and the job ID returned by
+download acceptance. After dispatch, only matching monotonic
+`device.job.state` and `device.jog.position` events advance the workflow.
+
 ## Executable fixtures
 
 The following artifacts are real G-code and pass the C virtual runtime:

@@ -131,6 +131,18 @@ int main(int argc, char **argv) {
         "G1 X2 Y0 F1200\n"
         "M5\nM9\n"
         "G0 X0 Y0\n";
+    static const uint8_t surface_engraving_gcode[] =
+        "; Cavo virtual runtime profile; not validated on physical hardware\n"
+        "; plan surface-engraving-contract\n"
+        "G21\n"
+        "G90\n"
+        "M5\n"
+        "G0 X1 Y1\n"
+        "M3 S300\n"
+        "G1 X8 Y1 F900\n"
+        "G1 X8 Y8 F900\n"
+        "M5\n"
+        "G0 X0 Y0\n";
     iot_device_error error;
     iot_device_host_action action;
     iot_device *device;
@@ -559,6 +571,38 @@ int main(int argc, char **argv) {
     require(strstr(output, "\"accepted\":\"cancel\","
                            "\"job_id\":\"boot-test-job-3\"") != NULL,
             "guarded cancel echoes current job id");
+
+    feed(device, 42, "device.job.download",
+         "{\"file_url\":\"http://127.0.0.1/surface-engraving.gcode\"}");
+    (void)drain(device, output, sizeof(output));
+    require(iot_device_poll_host_action(device, &action, &error),
+            "surface engraving download action");
+    require(iot_device_download_complete(device, "boot-test-job-4", &error),
+            "surface engraving download complete");
+    (void)drain(device, output, sizeof(output));
+    feed(device, 43, "device.job.load",
+         "{\"job_id\":\"boot-test-job-4\"}");
+    (void)drain(device, output, sizeof(output));
+    require(iot_device_poll_host_action(device, &action, &error),
+            "surface engraving load action");
+    require(iot_device_load_gcode(device, "boot-test-job-4",
+                                  surface_engraving_gcode,
+                                  sizeof(surface_engraving_gcode) - 1, &error),
+            "surface engraving JobArtifact load");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"phase\":\"loaded\"") != NULL,
+            "surface engraving reaches loaded");
+    feed(device, 44, "device.job.start",
+         "{\"job_id\":\"boot-test-job-4\"}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"phase\":\"running\"") != NULL,
+            "surface engraving starts through guarded job contract");
+    require(iot_device_tick(device, 3000, &error),
+            "surface engraving processing tick");
+    (void)drain(device, output, sizeof(output));
+    snapshot(device, state, sizeof(state));
+    require(strstr(state, "\"phase\":\"finished\"") != NULL,
+            "surface engraving reaches authoritative finished state");
 
     free(maker_sample);
     iot_device_free(device);

@@ -28,7 +28,8 @@ runtime has been validated on ESP32.
   ticks, and diagnostic snapshots.
 - `tests/vector_runner.c` and `tests/runtime_test.c`: protocol vectors plus the
   deterministic runtime scenario, including the real maker-desktop raster
-  sample.
+  sample and a surface-bound virtual-profile engraving job through guarded
+  download, load, start, and authoritative completion.
 
 Transport remains outside C. MQTT and browser commands both arrive as the same
 Frame shape, while downloads and camera PUT uploads cross explicit
