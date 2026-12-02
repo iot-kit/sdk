@@ -163,11 +163,12 @@ static bool queue_event(iot_device *device, const char *source_id,
 }
 
 static bool add_observer(observer *observers, size_t *count,
-                         const iot_frame *request) {
+                         const iot_frame *request, uint64_t idle_ms) {
     size_t i;
     for (i = 0; i < *count; i++) {
         if (strcmp(observers[i].role, request->source_role) == 0 &&
             strcmp(observers[i].id, request->source_id) == 0) {
+            observers[i].renewed_at_ms = idle_ms;
             return true;
         }
     }
@@ -176,18 +177,50 @@ static bool add_observer(observer *observers, size_t *count,
                    request->source_role);
     (void)snprintf(observers[*count].id, sizeof(observers[0].id), "%s",
                    request->source_id);
+    observers[*count].renewed_at_ms = idle_ms;
     (*count)++;
     return true;
 }
 
+static void expire_observers(observer *observers, size_t *count,
+                             uint64_t idle_ms) {
+    size_t read;
+    size_t keep = 0;
+    for (read = 0; read < *count; read++) {
+        if (idle_ms - observers[read].renewed_at_ms < IOT_OBSERVER_IDLE_LEASE_MS) {
+            observers[keep++] = observers[read];
+        }
+    }
+    *count = keep;
+}
+
+void iot_expire_observers(iot_device *device, uint64_t elapsed_ms) {
+    /* Keep observers through the terminal event of an in-flight operation. */
+    if (device->phase != JOB_DOWNLOADING && device->phase != JOB_LOADING &&
+        device->phase != JOB_RUNNING && device->homing_phase != HOMING_ACTIVE &&
+        !device->jog_active) {
+        device->observer_idle_ms += elapsed_ms;
+        expire_observers(device->observers, &device->observer_count,
+                         device->observer_idle_ms);
+    }
+    if (device->camera_phase != CAMERA_CAPTURING &&
+        device->camera_phase != CAMERA_UPLOADING) {
+        device->camera_observer_idle_ms += elapsed_ms;
+        expire_observers(device->camera_observers, &device->camera_observer_count,
+                         device->camera_observer_idle_ms);
+    }
+}
+
 bool iot_add_observer(iot_device *device, const iot_frame *request) {
-    return add_observer(device->observers, &device->observer_count, request);
+    return add_observer(device->observers, &device->observer_count, request,
+                        device->observer_idle_ms);
 }
 
 bool iot_add_camera_observer(iot_device *device,
                              const iot_frame *request) {
     return add_observer(device->camera_observers,
-                        &device->camera_observer_count, request);
+                        &device->camera_observer_count, request,
+                        device->camera_observer_idle_ms);
 }
 
 static bool job_params(const iot_device *device, char *out, size_t capacity) {

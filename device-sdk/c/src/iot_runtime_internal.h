@@ -9,6 +9,7 @@
 #define IOT_TX_FRAME_CAPACITY 4096U
 #define IOT_HOST_ACTION_CAPACITY 8U
 #define IOT_OBSERVER_CAPACITY 8U
+#define IOT_OBSERVER_IDLE_LEASE_MS 300000U
 
 typedef enum job_phase {
     JOB_EMPTY,
@@ -46,6 +47,7 @@ typedef struct tx_item {
 typedef struct observer {
     char role[32];
     char id[129];
+    uint64_t renewed_at_ms;
 } observer;
 
 struct iot_device {
@@ -100,8 +102,10 @@ struct iot_device {
 
     observer observers[IOT_OBSERVER_CAPACITY];
     size_t observer_count;
+    uint64_t observer_idle_ms;
     observer camera_observers[IOT_OBSERVER_CAPACITY];
     size_t camera_observer_count;
+    uint64_t camera_observer_idle_ms;
     tx_item tx[IOT_TX_CAPACITY];
     size_t tx_head;
     size_t tx_count;
@@ -121,6 +125,7 @@ bool iot_queue_camera_response(iot_device *device, const iot_frame *request,
                                const char *result_json);
 bool iot_queue_camera_error(iot_device *device, const iot_frame *request,
                             const char *message);
+void iot_expire_observers(iot_device *device, uint64_t elapsed_ms);
 bool iot_add_observer(iot_device *device, const iot_frame *request);
 bool iot_add_camera_observer(iot_device *device, const iot_frame *request);
 bool iot_emit_to(iot_device *device, const observer *target, bool job,

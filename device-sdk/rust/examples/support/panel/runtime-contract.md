@@ -67,6 +67,17 @@ the request source and registers that source as an observer for later state
 events. Reconnect uses this snapshot; sparse sequence gaps do not trigger an
 automatic refresh.
 
+Each endpoint keeps eight observer slots. A successful status request renews
+the source's slot for five minutes of endpoint idle time. An accepted operation
+that registers its requester renews that slot as well. The machine timer pauses
+during download, load, execution, homing and jogging, and the camera timer
+pauses during capture and upload. This keeps registered observers through the
+terminal projection. Once idle leases expire, later requests can reuse their
+slots. Clients that need unsolicited updates across longer idle periods must
+renew with the existing status request before the lease expires. A ninth
+source still receives an explicit capacity error while all slots are live.
+
+
 `device.camera.get_status` follows the same response-then-snapshot rule for the
 camera endpoint and registers only the requesting camera observer. Capture IDs
 remain stable across request retries; a transport reconnect explicitly closes

@@ -142,6 +142,9 @@ static bool handle_load(iot_device *device, const iot_frame *request,
     if (device->phase != JOB_DOWNLOADED) {
         return iot_queue_error(device, request, "load requires downloaded job");
     }
+    if (!iot_add_observer(device, request)) {
+        return iot_queue_error(device, request, "observer capacity reached");
+    }
     device->phase = JOB_LOADING;
     if (!iot_queue_response(device, request, response) ||
         !iot_commit(device, true, false) ||
@@ -186,6 +189,9 @@ static bool handle_start(iot_device *device, const iot_frame *request,
     }
     if (device->phase != JOB_LOADED) {
         return iot_queue_error(device, request, "start requires loaded job");
+    }
+    if (!iot_add_observer(device, request)) {
+        return iot_queue_error(device, request, "observer capacity reached");
     }
     device->phase = JOB_RUNNING;
     device->segment_index = 0;
@@ -248,6 +254,7 @@ static bool handle_jog_start(iot_device *device, const iot_frame *request,
     char axis[8];
     char direction[8];
     double feedrate;
+    double jog_direction;
     if (device->phase == JOB_RUNNING || device->phase == JOB_LOADING ||
         device->homing_phase == HOMING_ACTIVE) {
         return iot_queue_error(device, request, "jog unavailable while job is active");
@@ -262,13 +269,17 @@ static bool handle_jog_start(iot_device *device, const iot_frame *request,
         return iot_queue_error(device, request, "invalid jog params");
     }
     if (strcmp(direction, "+") == 0 || strcmp(direction, "pos") == 0) {
-        device->jog_direction = 1.0;
+        jog_direction = 1.0;
     } else if (strcmp(direction, "-") == 0 ||
                strcmp(direction, "neg") == 0) {
-        device->jog_direction = -1.0;
+        jog_direction = -1.0;
     } else {
         return iot_queue_error(device, request, "invalid jog direction");
     }
+    if (!iot_add_observer(device, request)) {
+        return iot_queue_error(device, request, "observer capacity reached");
+    }
+    device->jog_direction = jog_direction;
     device->jog_axis = axis[0];
     device->jog_feedrate = feedrate;
     device->jog_active = true;
@@ -321,6 +332,9 @@ static bool handle_home(iot_device *device, const iot_frame *request,
         device->homing_phase == HOMING_ACTIVE) {
         return iot_queue_error(device, request,
                                "home unavailable while motion is active");
+    }
+    if (!iot_add_observer(device, request)) {
+        return iot_queue_error(device, request, "observer capacity reached");
     }
     device->homing_phase = HOMING_ACTIVE;
     device->homing_elapsed_ms = 0;
@@ -708,6 +722,7 @@ bool iot_device_tick(iot_device *device, uint64_t now_ms,
     }
     elapsed = now_ms - device->last_tick_ms;
     device->last_tick_ms = now_ms;
+    iot_expire_observers(device, elapsed);
     if (device->homing_phase == HOMING_ACTIVE && elapsed > 0) {
         device->homing_elapsed_ms += elapsed;
         if (device->homing_elapsed_ms >= HOME_DURATION_MS) {

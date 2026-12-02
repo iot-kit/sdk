@@ -118,6 +118,69 @@ static uint8_t *read_file(const char *path, size_t *length) {
     return bytes;
 }
 
+static void check_observer_leases(char *output, size_t capacity) {
+    iot_device_error error;
+    iot_device *device = iot_device_new(
+        "{\"device_id\":\"isolated-device\",\"runtime_id\":\"boot-leases\"}",
+        &error);
+    unsigned index;
+    require(device != NULL, "observer lease device creation");
+    require(iot_device_tick(device, 10000, &error), "initial lease clock");
+
+    for (index = 0; index < 8; index++) {
+        char client[32];
+        (void)snprintf(client, sizeof(client), "observer-%u", index);
+        feed_source_target(device, client, "isolated-device", 100 + index,
+                           "device.device.get_status", "{}");
+        require(drain(device, output, capacity) == 3,
+                "observer gets response and both authoritative snapshots");
+        feed_source_target(device, client, "camera-isolated-device",
+                           200 + index, "device.camera.get_status", "{}");
+        require(drain(device, output, capacity) == 2,
+                "camera observer gets response and snapshot");
+    }
+    require(iot_device_tick(device, 309999, &error), "before idle expiry");
+    feed_source_target(device, "new-observer", "isolated-device", 301,
+                       "device.device.get_status", "{}");
+    require(drain(device, output, capacity) == 1 &&
+            strstr(output, "observer capacity reached") != NULL,
+            "unexpired observers keep their slots");
+    feed_source_target(device, "observer-0", "isolated-device", 302,
+                       "device.device.get_status", "{}");
+    require(drain(device, output, capacity) == 3,
+            "full table permits an existing client to renew");
+
+    feed_source_target(device, "observer-0", "isolated-device", 303,
+                       "device.device.home", "{}");
+    require(drain(device, output, capacity) == 9,
+            "all unexpired observers receive homing start");
+    require(iot_device_tick(device, 610000, &error),
+            "terminal tick after nominal lease expiry");
+    require(drain(device, output, capacity) == 8 &&
+            count_occurrences(output, "\"homing\":\"homed\"") == 8,
+            "in-flight operation keeps every observer through terminal state");
+    feed_source_target(device, "new-observer", "camera-isolated-device", 304,
+                       "device.camera.get_status", "{}");
+    require(drain(device, output, capacity) == 2,
+            "machine activity does not hold expired camera observers");
+
+    require(iot_device_tick(device, 610001, &error), "exact idle boundary");
+    feed_source_target(device, "new-observer", "isolated-device", 305,
+                       "device.device.get_status", "{}");
+    require(drain(device, output, capacity) == 3 &&
+            count_occurrences(output, "\"runtime_id\":\"boot-leases\"") == 2 &&
+            strstr(output, "\"phase\":\"empty\"") != NULL &&
+            strstr(output, "\"homing\":\"homed\"") != NULL,
+            "replacement gets same runtime, job and position after expiry");
+    feed_source_target(device, "new-observer", "isolated-device", 306,
+                       "device.device.home", "{}");
+    require(drain(device, output, capacity) == 3 &&
+            strstr(output, "\"id\":\"observer-0\"") != NULL &&
+            strstr(output, "\"id\":\"observer-1\"") == NULL,
+            "only renewed and replacement observers receive later events");
+    iot_device_free(device);
+}
+
 int main(int argc, char **argv) {
     static char output[300000];
     static char state[4096];
@@ -151,6 +214,7 @@ int main(int argc, char **argv) {
     size_t maker_sample_length;
     require(argc == 2, "maker sample path argument");
     maker_sample = read_file(argv[1], &maker_sample_length);
+    check_observer_leases(output, sizeof(output));
 
     download_observer_device = iot_device_new(
         "{\"device_id\":\"isolated-device\","
