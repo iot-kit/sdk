@@ -100,6 +100,42 @@ static void snapshot(iot_device *device, char *out, size_t capacity) {
     out[length] = '\0';
 }
 
+static void read_ready_seq(const char *state, char seq[21]) {
+    const char *prefix = "\"ready_seq\":\"";
+    const char *value = strstr(state, prefix);
+    size_t digits;
+    require(value != NULL, "ready projection includes a sequence");
+    value += strlen(prefix);
+    digits = strspn(value, "0123456789");
+    require(digits > 0 && digits < 21 && value[digits] == '"',
+            "readiness sequence is a decimal string");
+    memcpy(seq, value, digits);
+    seq[digits] = '\0';
+}
+
+static void start_guarded(iot_device *device, uint64_t id, const char *runtime,
+                          const char *job, const char *ready_seq) {
+    char params[192];
+    (void)snprintf(params, sizeof(params),
+                   "{\"runtime_id\":\"%s\",\"job_id\":\"%s\",\"ready_seq\":\"%s\"}",
+                   runtime, job, ready_seq);
+    feed(device, id, "device.job.start", params);
+}
+
+static void home_loaded_job(iot_device *device, uint64_t id, uint64_t now_ms,
+                            char *output, size_t capacity, char ready_seq[21]) {
+    iot_device_error error;
+    feed(device, id, "device.device.home", "{}");
+    (void)drain(device, output, capacity);
+    require(strstr(output, "\"ready_seq\":null,\"reason\":\"homing\"") != NULL,
+            "home acceptance leaves job blocked");
+    require(iot_device_tick(device, now_ms, &error), "loaded job home completes");
+    (void)drain(device, output, capacity);
+    require(strstr(output, "\"homing\":\"homed\"") != NULL,
+            "ready job also projects independent homed position");
+    read_ready_seq(output, ready_seq);
+}
+
 static uint8_t *read_file(const char *path, size_t *length) {
     FILE *file = fopen(path, "rb");
     uint8_t *bytes;
@@ -547,23 +583,73 @@ int main(int argc, char **argv) {
     require(strstr(output, "\"phase\":\"loaded\"") != NULL,
             "loaded phase");
 
-    feed(device, 36, "device.job.start", "{\"job_id\":\"wrong-job\"}");
+    feed(device, 36, "device.job.start", "{\"job_id\":\"boot-test-job-1\"}");
     (void)drain(device, output, sizeof(output));
-    require(strstr(output, "\"err\"") != NULL,
-            "start rejects a mismatched job id");
-    feed(device, 6, "device.job.start",
-         "{\"job_id\":\"boot-test-job-1\"}");
+    require(strstr(output, "start_guard_required") != NULL,
+            "start rejects a legacy request without a readiness guard");
+    start_guarded(device, 90, "boot-test", "boot-test-job-1", "1");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "home_required") != NULL,
+            "home before load does not prepare this job");
+    feed(device, 91, "device.device.home", "{}");
+    (void)drain(device, output, sizeof(output));
+    start_guarded(device, 92, "boot-test", "boot-test-job-1", "1");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"message\":\"homing\"") != NULL,
+            "home ACK does not permit start");
+    require(iot_device_home_failed(device, "simulated limit unavailable", &error),
+            "loaded job home failure");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "\"ready_seq\":null,\"reason\":\"homing_failed\"") != NULL,
+            "failed home blocks readiness");
+    start_guarded(device, 93, "boot-test", "boot-test-job-1", "1");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "homing_failed") != NULL, "failed home rejects start");
+
+    char ready_seq[21];
+    char stale_seq[21];
+    home_loaded_job(device, 94, 1800, output, sizeof(output), stale_seq);
+    feed(device, 95, "device.jog.start",
+         "{\"axis\":\"x\",\"direction\":\"+\",\"feedrate\":600}");
+    (void)drain(device, output, sizeof(output));
+    start_guarded(device, 96, "boot-test", "boot-test-job-1", stale_seq);
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "jog_active") != NULL, "active jog rejects start");
+    feed(device, 97, "device.jog.stop", "{\"axis\":\"x\"}");
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "home_required") != NULL,
+            "stopping jog does not restore invalidated readiness");
+    home_loaded_job(device, 98, 2300, output, sizeof(output), ready_seq);
+    require(strcmp(ready_seq, stale_seq) != 0, "rehome issues a fresh sequence");
+    start_guarded(device, 99, "boot-test", "boot-test-job-1", stale_seq);
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "start_readiness_stale") != NULL,
+            "a stale readiness sequence cannot start the same job");
+    start_guarded(device, 100, "prior-boot", "boot-test-job-1", ready_seq);
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "start_target_mismatch") != NULL,
+            "start rejects a prior runtime");
+    start_guarded(device, 101, "boot-test", "wrong-job", ready_seq);
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "start_target_mismatch") != NULL,
+            "start rejects a different job");
+    start_guarded(device, 6, "boot-test", "boot-test-job-1", ready_seq);
     (void)drain(device, output, sizeof(output));
     require(strstr(output, "\"phase\":\"running\"") != NULL,
             "running phase");
     require(strstr(output, "\"accepted\":\"start\","
                            "\"job_id\":\"boot-test-job-1\"") != NULL,
             "guarded start echoes current job id");
+    start_guarded(device, 102, "boot-test", "boot-test-job-1", ready_seq);
+    (void)drain(device, output, sizeof(output));
+    require(strstr(output, "job_not_loaded") != NULL &&
+                strstr(output, "device.job.started") == NULL,
+            "consumed readiness cannot start twice");
     feed(device, 37, "device.device.home", "{}");
     (void)drain(device, output, sizeof(output));
     require(strstr(output, "\"err\"") != NULL,
             "home rejects running job motion");
-    require(iot_device_tick(device, 1400, &error), "processing tick");
+    require(iot_device_tick(device, 2400, &error), "processing tick");
     (void)drain(device, output, sizeof(output));
     snapshot(device, state, sizeof(state));
     require(strstr(state, "\"phase\":\"finished\"") != NULL,
@@ -614,12 +700,12 @@ int main(int argc, char **argv) {
     require(strstr(output, "\"phase\":\"loaded\"") != NULL,
             "real maker-desktop sample reaches loaded");
 
-    feed(device, 38, "device.job.start", "{\"job_id\":\"wrong-job\"}");
+    home_loaded_job(device, 103, 2900, output, sizeof(output), ready_seq);
+    start_guarded(device, 38, "boot-test", "boot-test-job-1", ready_seq);
     (void)drain(device, output, sizeof(output));
     require(strstr(output, "\"err\"") != NULL,
             "sample start rejects stale job id");
-    feed(device, 39, "device.job.start",
-         "{\"job_id\":\"boot-test-job-3\"}");
+    start_guarded(device, 39, "boot-test", "boot-test-job-3", ready_seq);
     (void)drain(device, output, sizeof(output));
     require(strstr(output, "\"phase\":\"running\"") != NULL,
             "sample starts with current job id");
@@ -656,12 +742,12 @@ int main(int argc, char **argv) {
     (void)drain(device, output, sizeof(output));
     require(strstr(output, "\"phase\":\"loaded\"") != NULL,
             "surface engraving reaches loaded");
-    feed(device, 44, "device.job.start",
-         "{\"job_id\":\"boot-test-job-4\"}");
+    home_loaded_job(device, 104, 3400, output, sizeof(output), ready_seq);
+    start_guarded(device, 44, "boot-test", "boot-test-job-4", ready_seq);
     (void)drain(device, output, sizeof(output));
     require(strstr(output, "\"phase\":\"running\"") != NULL,
             "surface engraving starts through guarded job contract");
-    require(iot_device_tick(device, 3000, &error),
+    require(iot_device_tick(device, 5000, &error),
             "surface engraving processing tick");
     (void)drain(device, output, sizeof(output));
     snapshot(device, state, sizeof(state));

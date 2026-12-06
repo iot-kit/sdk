@@ -227,6 +227,8 @@ static bool job_params(const iot_device *device, char *out, size_t capacity) {
     char reason[512];
     char job_id[96];
     char progress[512];
+    char readiness[96];
+    const char *block = iot_job_start_block(device);
     int progress_len;
     int length;
     if (!iot_json_escape(device->failure_reason, reason, sizeof(reason)))
@@ -267,17 +269,25 @@ static bool job_params(const iot_device *device, char *out, size_t capacity) {
     }
     if (progress_len <= 0 || (size_t)progress_len >= sizeof(progress))
         return false;
+    if (block == NULL)
+        (void)snprintf(readiness, sizeof(readiness),
+                       "{\"ready_seq\":\"%" PRIu64 "\",\"reason\":null}",
+                       device->ready_seq);
+    else
+        (void)snprintf(readiness, sizeof(readiness),
+                       "{\"ready_seq\":null,\"reason\":\"%s\"}", block);
     length = snprintf(
         out, capacity,
         "{\"runtime_id\":\"%s\",\"device_seq\":%" PRIu64
         ",\"job_id\":%s,\"phase\":\"%s\",\"progress\":%s,"
-        "\"reason\":%s%s%s,\"simulated\":true,\"time_scale\":%.3f}",
+        "\"reason\":%s%s%s,\"simulated\":true,\"time_scale\":%.3f,"
+        "\"readiness\":%s}",
         device->runtime_id, device->device_seq, job_id,
         phase_name(device->phase), progress,
         device->failure_reason[0] == '\0' ? "null" : "\"",
         device->failure_reason[0] == '\0' ? "" : reason,
         device->failure_reason[0] == '\0' ? "" : "\"",
-        device->time_scale);
+        device->time_scale, readiness);
     return length > 0 && (size_t)length < capacity;
 }
 

@@ -129,6 +129,7 @@ pub const PAGE: &str = r####"<!doctype html>
   }
   function renderJob() {
     const job = runtime?.state?.job || {}, position = runtime?.state?.position || {}, progress = job.progress || {}, phase = job.phase || 'empty';
+    const startReady = Boolean(job.readiness?.ready_seq) && job.readiness.reason === null;
     const active = ['downloading','loading','running'].includes(phase) || position.homing === 'homing', motionBusy = active || Boolean(activeJog);
     const determinate = progress.mode === 'determinate' && Number.isFinite(Number(progress.percent));
     $('job-phase').textContent = phaseNames[phase] || phase;
@@ -140,7 +141,7 @@ pub const PAGE: &str = r####"<!doctype html>
     if (phase === 'downloading') meta = progress.mode === 'determinate' ? `${number(progress.bytes_received)} / ${number(progress.bytes_total)} B` : `已接收 ${number(progress.bytes_received)} B · 总量未知`;
     else if (phase === 'downloaded') meta = '权威状态：已下载，等待装载';
     else if (phase === 'loading') meta = '设备正在装载 · 未提供百分比';
-    else if (phase === 'loaded') meta = position.homing === 'homed' ? '已装载并回零 · 可由用户启动' : '已装载 · 启动前请先回零';
+    else if (phase === 'loaded') meta = startReady ? '已装载并回零 · 可由用户启动' : ({homing:'已装载 · 正在回零',homing_failed:'已装载 · 回零失败',jog_active:'已装载 · 正在点动',home_required:'已装载 · 启动前请为此作业回零'})[job.readiness?.reason] || '已装载 · 等待设备就绪';
     else if (phase === 'running') meta = `段 ${progress.segment ?? '—'} · 预计 ${progress.eta_seconds ?? '—'} 秒`;
     else if (phase === 'finished') meta = '设备权威终态：已完成';
     else if (phase === 'cancelled') meta = '设备权威终态：已停止';
@@ -149,7 +150,7 @@ pub const PAGE: &str = r####"<!doctype html>
     const ready = mainLive(), jobId = Boolean(job.job_id), canDownload = ['empty','finished','failed','cancelled'].includes(phase);
     $('download').disabled = !ready || !supports('device.job.download') || motionBusy || !canDownload;
     $('load').disabled = !ready || !supports('device.job.load') || phase !== 'downloaded' || !jobId;
-    $('start').disabled = !ready || !supports('device.job.start') || phase !== 'loaded' || position.homing !== 'homed' || !jobId;
+    $('start').disabled = !ready || !supports('device.job.start') || !startReady || motionBusy || !jobId;
     $('stop').disabled = !ready || !supports('device.job.cancel') || phase !== 'running' || !jobId;
     $('home').disabled = !ready || !supports('device.device.home') || motionBusy;
     for (const key of document.querySelectorAll('.jog-key')) { key.disabled = !ready || !supports('device.jog.start') || motionBusy; key.dataset.held = String(activeJog?.button === key); }
@@ -175,6 +176,11 @@ pub const PAGE: &str = r####"<!doctype html>
   function stopJog() { if (!activeJog) return; const axis = activeJog.axis; activeJog = null; send('device.jog.stop', {axis}); render(); }
   function beginJog(button) { if (button.disabled || activeJog) return; activeJog = {axis:button.dataset.axis,button}; send('device.jog.start', {axis:activeJog.axis,direction:button.dataset.direction,feedrate:Number($('feed').value)}); render(); }
   function guarded(method) { const jobId = runtime?.state?.job?.job_id; if (jobId) send(method, {job_id:jobId}); }
+  function startJob() {
+    const job = runtime?.state?.job;
+    if ($('start').disabled || !job?.runtime_id || !job.job_id || !job.readiness?.ready_seq) return;
+    send('device.job.start', {runtime_id:job.runtime_id, job_id:job.job_id, ready_seq:job.readiness.ready_seq});
+  }
   async function registerDevice(forceRefresh = false) {
     if (registrationBusy) return;
     if (panel?.claim && !forceRefresh) { openClaim(); return; }
@@ -192,7 +198,7 @@ pub const PAGE: &str = r####"<!doctype html>
   $('feed').oninput = () => $('feed-label').textContent = `${$('feed').value} mm/min`;
   $('home').onclick = () => send('device.device.home', {});
   $('download').onclick = () => { const file_url = $('job-url').value.trim(); if (!/^https?:\/\//i.test(file_url)) { tell('请输入有效的 HTTP(S) G-code 下载地址'); return; } try { $('job-file-name').textContent = decodeURIComponent(new URL(file_url).pathname.split('/').filter(Boolean).at(-1) || '远程 JobArtifact'); } catch {} send('device.job.download', {file_url}); };
-  $('load').onclick = () => guarded('device.job.load'); $('start').onclick = () => guarded('device.job.start'); $('stop').onclick = () => guarded('device.job.cancel');
+  $('load').onclick = () => guarded('device.job.load'); $('start').onclick = startJob; $('stop').onclick = () => guarded('device.job.cancel');
   $('snapshot').onclick = async () => { await refreshPanel(); send('device.device.get_status', {}); tell('已请求权威快照'); };
   $('register').onclick = () => registerDevice(false); $('refresh-claim').onclick = () => registerDevice(true); $('close-claim').onclick = closeClaim; $('claim-overlay').onclick = event => { if (event.target === $('claim-overlay')) closeClaim(); };
   document.addEventListener('keydown', event => { if (event.key === 'Escape') { stopJog(); closeClaim(); } });

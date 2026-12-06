@@ -78,6 +78,8 @@ struct iot_device {
 
     job_phase phase;
     char job_id[64];
+    uint64_t ready_seq;
+    bool homing_loaded_job;
     char failure_reason[256];
     uint64_t bytes_received;
     uint64_t bytes_total;
@@ -128,6 +130,7 @@ bool iot_queue_camera_error(iot_device *device, const iot_frame *request,
 void iot_expire_observers(iot_device *device, uint64_t elapsed_ms);
 bool iot_add_observer(iot_device *device, const iot_frame *request);
 bool iot_add_camera_observer(iot_device *device, const iot_frame *request);
+const char *iot_job_start_block(const iot_device *device);
 bool iot_emit_to(iot_device *device, const observer *target, bool job,
                  bool position);
 bool iot_commit(iot_device *device, bool job, bool position);

@@ -707,12 +707,22 @@ mod integration_tests {
         assert_eq!(homed["state"]["position"]["y"], 0.0);
         assert_eq!(homed["state"]["position"]["z"], 0.0);
         assert_eq!(homed["state"]["position"]["simulated"], true);
+        let ready = &homed["state"]["job"];
+        let mqtt_ready = wait_app_job(&mut app, handle, |job| {
+            job["readiness"]["ready_seq"].is_string()
+        });
+        assert_same_job_commit(&homed, &mqtt_ready);
+        assert_eq!(mqtt_ready["readiness"], ready["readiness"]);
 
         let start = ws_command(
             &mut ws,
             "start",
             "device.job.start",
-            json!({ "job_id": job_id }),
+            json!({
+                "runtime_id": ready["runtime_id"],
+                "job_id": job_id,
+                "ready_seq": ready["readiness"]["ready_seq"],
+            }),
         );
         assert!(start["ok"].as_bool().unwrap());
         assert_eq!(start["result"]["job_id"], job_id);

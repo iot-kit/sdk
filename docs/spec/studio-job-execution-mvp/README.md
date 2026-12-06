@@ -1,8 +1,8 @@
 # Studio executable job handoff
 
-Status: SDK and virtual-device contract implemented. Desktop orchestration still
-needs the guarded load, authoritative home, and guarded start changes described
-below. This contract applies to executable `JobArtifact` bytes only. A router
+Status: C virtual-runtime and panel readiness implemented. Hosts must adopt the
+guarded start request below before this runtime is deployed to them. This
+contract applies to executable `JobArtifact` bytes only. A router
 plan, neutral toolpath preview, or assembly preview is not an executable job.
 
 ## Ownership and evidence
@@ -33,7 +33,7 @@ After each successful native connection, send:
 Remain in `recovering` until both authoritative events arrive:
 
 ```json
-{"method":"device.job.state","params":{"runtime_id":"boot-id","device_seq":10,"job_id":null,"phase":"empty","progress":{"mode":"indeterminate"},"reason":null,"simulated":true,"time_scale":100.0}}
+{"method":"device.job.state","params":{"runtime_id":"boot-id","device_seq":10,"job_id":null,"phase":"empty","progress":{"mode":"indeterminate"},"reason":null,"simulated":true,"time_scale":100.0,"readiness":{"ready_seq":null,"reason":"job_not_loaded"}}}
 {"method":"device.jog.position","params":{"runtime_id":"boot-id","device_seq":10,"x":0.0,"y":0.0,"z":0.0,"homing":"unknown","simulated":true}}
 ```
 
@@ -94,18 +94,19 @@ The exact command/state sequence is:
    ```
 
    The `{accepted:"home"}` Response is not proof of home. Wait for a newer
-   matching-runtime `device.jog.position` with `homing:"homed"`. Coordinates
-   `(0,0,0)` alone are never proof of home.
-5. After the matching `homed` event, enter the host-only
+   matching-runtime `device.jog.position` with `homing:"homed"` and a matching
+   `device.job.state` with a non-null readiness sequence. Coordinates
+   `(0,0,0)` alone are never proof of home. Both projections at home completion
+   share the same commit sequence.
+5. After both projections arrive, enter the host-only
    `awaiting_start_confirmation` stage. Show an explicit confirmation that is
-   bound to the frozen runtime ID and job ID. Do not send any start request
-   while the dialog is pending. A disconnect, runtime change, job-ID change,
-   or non-loaded authoritative job phase invalidates the confirmation.
-6. Only after the user explicitly confirms, start with the same job ID,
-   exactly once:
+   bound to the frozen runtime ID, job ID and readiness sequence. Do not send
+   any start request while the dialog is pending. A disconnect, change of
+   transport or change to any component of the guard invalidates confirmation.
+6. Only after the user explicitly confirms, send the frozen guard once:
 
    ```json
-   {"method":"device.job.start","params":{"job_id":"boot-id-job-1"}}
+   {"method":"device.job.start","params":{"runtime_id":"boot-id","job_id":"boot-id-job-1","ready_seq":"18"}}
    ```
 
    Wait for the matching authoritative `phase:"running"`, then render progress
@@ -114,10 +115,36 @@ The exact command/state sequence is:
    as visible terminal results and preserve their reason. Do not infer success
    from local elapsed time, progress 100, an ACK, or a closed connection.
 
-`job_id` remains stable from accepted download through terminal state. New
-hosts always send it on load/start/cancel even though the current virtual
-runtime retains optional-ID compatibility for older clients. A mismatched ID
-must fail rather than operating on the current device job.
+`job_id` remains stable from accepted download through terminal state. Hosts
+always send it on load/start/cancel. Load and cancel retain optional-ID
+compatibility. The guarded C runtime requires all three start fields.
+
+### Device readiness and compatibility
+
+- The `readiness` object on `device.job.state` contains either
+  `{"ready_seq":"18","reason":null}` or a null sequence and one blocking
+  reason (`job_not_loaded`, `homing`, `homing_failed`, `jog_active`,
+  `home_required`). `reason` at the outer job-state level remains the job
+  failure reason. An older snapshot without `readiness` cannot enable guarded
+  start, and an unknown reason must also be handled as blocked.
+- A readiness sequence is the positive commit sequence of a successful home
+  begun while this same job was loaded. It travels as a canonical decimal
+  string so it survives a JS round-trip. A status refresh repeats the current
+  guard. Starting home again, jogging, replacing the job, or accepting start
+  invalidates the existing guard. A later home generates a new guard.
+- Start errors keep the existing Response envelope. The C runtime returns
+  `start_guard_required` for missing or incorrectly typed guard fields,
+  `start_target_mismatch` for a different runtime or job, the current blocking
+  reason for a non-ready job, and `start_readiness_stale` for a superseded
+  sequence. Admission may also fail when the output queue cannot carry the
+  start commit. No rejected start transitions the job to running.
+- Protocol owner synchronization covers additive `JobState.readiness`
+  serialization with absent-field compatibility and optional guarded Start
+  decoding for historical runtimes. Any supplied guard fields must form a
+  complete valid tuple. Required vectors cover old state and old start decode,
+  ready and blocked snapshots, malformed readiness, guarded start round-trip,
+  partial/non-string guards and status replay preserving readiness. Runtime
+  tests own stale identifiers, superseded sequences and motion conflicts.
 
 ## Failure and disconnection rules
 
@@ -141,14 +168,14 @@ The current Desktop `DeviceSession` already performs real artifact upload,
 ticket acquisition, download dispatch, state ordering, and terminal ownership.
 Its remaining execution delta is:
 
-1. Replace `{}` load/start params with the frozen `m_activeJobId`.
+1. Send `job_id` for load and the frozen readiness guard for start.
 2. Track dispatch stage so downloaded/loaded events and Responses cannot issue
    duplicate side effects.
 3. Consume `device.jog.position` with an independent
    `(runtime_id, device_seq)` watermark.
-4. After matching `loaded`, issue home once and wait for `homed`; on `failed`,
-   surface the reason and do not start.
-5. After matching `homed` while the guarded job is still loaded, enter
+4. After matching `loaded`, issue home once and wait for matching `homed` and
+   ready projections. Surface failures and blocking reasons.
+5. After both projections confirm this runtime and job, enter
    `awaiting_start_confirmation`. Issue no device command until the user
    confirms the exact runtime/job pair.
 6. After valid explicit confirmation, issue guarded start once.

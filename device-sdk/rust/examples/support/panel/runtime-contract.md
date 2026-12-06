@@ -117,8 +117,11 @@ Home is mutually exclusive with jog and running jobs. Its ACK only accepts the
 request; `device.jog.position` is authoritative. The simulated runtime commits
 `homing`, completes after 500 ms of injected monotonic time, then commits
 `homed` and zero coordinates. A host-injected failure commits `failed` with a
-reason. Load/start/cancel accept an optional `job_id` for compatibility and
-reject a supplied ID that does not match the current job.
+reason. When home began while the same job was loaded, successful completion
+also publishes the one-shot job readiness guard. Load and cancel accept an
+optional `job_id` for compatibility. Start requires the guard tuple published
+by the device. See [the executable job handoff](../../../../../docs/spec/studio-job-execution-mvp/README.md#device-readiness-and-compatibility)
+for the wire shape, invalidation and rejection rules.
 
 ## Onboarding and presence
 
