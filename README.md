@@ -23,18 +23,27 @@ PSRAM、ILI9341 显示和 XPT2046 电阻触摸，并通过 WiFi、MQTT 和
 | LCD | ILI9341，240x320 | CS 10，DC 5，RST 4，BL 6 |
 | Touch | XPT2046 | CS 7，IRQ 8，低有效 |
 | Shared SPI | SPI2 | MOSI 11，MISO 13，SCLK 12 |
-| Serial | USB UART | `/dev/cu.usbserial-1120` |
+| Serial | USB UART | 按本机识别出的设备端口配置 |
 
 ## 构建与烧录
 
-先激活本机 ESP-IDF 环境：
+将 `iot-kit/sdk` 和此仓库放在同一父目录下。先在本机安装 ESP-IDF 和
+Espressif 工具，并配置 `ESP_IDF_DIR` 指向 ESP-IDF checkout。也可复用已激活的
+`IDF_PATH`。如果工具目录不是 `~/.espressif`，再配置 `IDF_TOOLS_PATH`。
+
+在设备仓库根目录运行：
 
 ```bash
-source /Users/qy/code/my-github/quickapp-kit-ai/quickapp-embedded/quickapp-device-esp32/activate.sh
-idf.py -B build build
-idf.py -p /dev/cu.usbserial-1120 flash
-idf.py -p /dev/cu.usbserial-1120 monitor
+./scripts/esp32/check-esp32.sh
+./scripts/esp32/flash-esp32.sh --build-only
+./scripts/esp32/flash-esp32.sh --port /dev/cu.usbserial-XXXX
 ```
+
+第一条检查项目、工具链和 SDK 的 FFI 静态库，传入 `--port` 时也检查串口。
+如需生成 FFI 静态库，先安装 `cargo +esp` 工具链并运行
+`../sdk/embedded/esp32/build.sh`。第二条只构建固件。第三条会构建、烧录并查看
+串口日志，退出串口监视用 Ctrl-]。可用 `ESP32_PORT` 配置端口，
+或用 `--no-monitor` 在烧录完成后退出。
 
 板级 GPIO、屏幕尺寸、SPI 频率和触摸映射参数在
 [`main/Kconfig.projbuild`](main/Kconfig.projbuild) 中配置。默认值对应当前
