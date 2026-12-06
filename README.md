@@ -7,11 +7,11 @@
 | `common-sdk/` | Rust，crate `iot-common`：Transport、Session、重连、Frame 传输与 IPC。 |
 | `device-sdk/rust/` | Rust，crate `iot-device`：冻结设备核，以及承载网络和 UI adapter 的 examples。 |
 | `device-sdk/c/` | C99 设备交付实现：有界 Frame、虚拟 runtime、G-code 模拟与一致性测试。 |
+| [`device-sdk/ffi/`](device-sdk/ffi/) | Rust，crate `iot-device-ffi`：C ABI staticlib。 |
+| [`device-sdk/esp32/`](device-sdk/esp32/README.md) | ESP32-S3 固件、FFI 静态库构建脚本与 ESP-IDF 组件。 |
 | `app-sdk/` | Rust，crate `iot-app`：应用侧多设备 handle、dispatch 与 IPC 门面。 |
 | `app-ffi/` | Rust + C header，crate `iot-app-ffi`：Qt 等原生宿主使用的通用 app C ABI。 |
-| `device-ffi/` | Rust，crate `iot-device-ffi`：C ABI staticlib，过渡用。 |
 | `cloud-sdk/` | Go module `github.com/iot-kit/sdk/cloud-sdk`：云侧核心库。 |
-| `embedded/esp32/` | ESP32 静态库构建脚本与 idf_component。 |
 
 ## 快速验证
 

@@ -1,13 +1,13 @@
 set(sdk_root "${CMAKE_CURRENT_LIST_DIR}/../../..")
 set(ffi_archive "${sdk_root}/dist/esp32/libiot_device_ffi.a")
-set(ffi_include_dir "${sdk_root}/device-ffi/include")
+set(ffi_include_dir "${sdk_root}/device-sdk/ffi/include")
 
 idf_component_register(INCLUDE_DIRS "${ffi_include_dir}")
 
 if(CONFIG_IOT_DEVICE_FFI_ENABLED)
     if(NOT EXISTS "${ffi_archive}")
         message(FATAL_ERROR
-            "Missing ${ffi_archive}. Run ${sdk_root}/embedded/esp32/build.sh first.")
+            "Missing ${ffi_archive}. Run ${CMAKE_CURRENT_LIST_DIR}/../build.sh first.")
     endif()
 
     add_library(iot_device_ffi STATIC IMPORTED)

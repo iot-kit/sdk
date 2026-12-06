@@ -5,7 +5,7 @@ members = [
     "device-sdk/rust",
     "app-sdk",
     "app-ffi",
-    "device-ffi",
+    "device-sdk/ffi",
 ]
 
 [workspace.package]
